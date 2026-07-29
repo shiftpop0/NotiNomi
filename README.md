@@ -211,6 +211,6 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 0.2 已完成小米 15 + 2025 款蔚来 EC6 实车验证。直接蓝牙双向通信能够让 App 从车机扬声器播放音频，并通过车机 Bluetooth SCO 麦克风收到清晰的用户语音；通信期间车机音乐暂停，结束后正常恢复。四种公开 Android 音频焦点策略均无法压低车机本地音乐，因此产品路线接受通信期间暂停音乐。
 
-1.0 首版已经完成通知读取、允许列表、微信通知基础解析、动态 TTS/SCO 播报队列、产品化 UI 和日志文件导出，并完成首轮真实消息测试。当前优化开发按 [1.0 优化计划](docs/NOTINOMI_1_0_OPTIMIZATION_PLAN.md) 进行；开发状态和交接信息见 [工作日志](docs/WORKLOG.md) 与 [交接快照](docs/HANDOFF.md)。
+1.0 首版已经完成通知读取、允许列表、微信通知基础解析、动态 TTS/SCO 播报队列、产品化 UI 和日志文件导出，并完成首轮真实消息测试。全部已实现与待实现能力统一维护在 [1.0 功能与未来计划索引](docs/NOTINOMI_1_0_FEATURE_INDEX.md)，具体技术方案见 [1.0 优化计划](docs/NOTINOMI_1_0_OPTIMIZATION_PLAN.md)；开发状态和交接信息见 [工作日志](docs/WORKLOG.md) 与 [交接快照](docs/HANDOFF.md)。
 
 当前不会宣称已经完成语音识别、消息回复或智能体操作；这些能力仍分别属于 2.0 和 3.0 路线。1.0 的 AI 能力仅限可关闭、失败可降级的播报前文本摘要。
