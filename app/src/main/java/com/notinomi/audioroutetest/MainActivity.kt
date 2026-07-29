@@ -12,8 +12,10 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.View
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -79,8 +81,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        binding.root.applySafeDrawingInsets()
         audioManager = getSystemService(AudioManager::class.java)
         preferences = NotificationPreferences(applicationContext)
 
@@ -134,16 +138,18 @@ class MainActivity : AppCompatActivity() {
             if (checked && preferences.snapshot().allowedPackages.isEmpty()) {
                 setMasterSwitchChecked(false)
                 toast(R.string.select_at_least_one_app)
-                showAppSelectionDialog()
+                openAppSelection()
                 return@setOnCheckedChangeListener
             }
-            if (checked && !hasBluetoothPermission()) {
+            val carMode =
+                preferences.snapshot().outputMode == NotificationPreferences.OutputMode.CAR
+            if (checked && carMode && !hasBluetoothPermission()) {
                 setMasterSwitchChecked(false)
                 bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
                 return@setOnCheckedChangeListener
             }
-            val selectedDevice = if (checked) selectedBluetoothDevice() else null
-            if (checked && selectedDevice == null) {
+            val selectedDevice = if (checked && carMode) selectedBluetoothDevice() else null
+            if (checked && carMode && selectedDevice == null) {
                 setMasterSwitchChecked(false)
                 showBluetoothDeviceDialog()
                 return@setOnCheckedChangeListener
@@ -171,7 +177,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         binding.rescanAppsButton.setOnClickListener {
-            if (installedApps.isEmpty()) loadInstalledApps() else showAppSelectionDialog()
+            openAppSelection()
         }
         binding.pauseOnLockSwitch.setOnCheckedChangeListener { _, checked ->
             preferences.setLockScreenPolicy(
@@ -183,11 +189,55 @@ class MainActivity : AppCompatActivity() {
             )
             AppRuntime.log.add("UI", "LOCK_SCREEN_POLICY skip=$checked")
         }
+        binding.outputModeGroup.setOnCheckedChangeListener { _, checkedId ->
+            val outputMode = if (checkedId == R.id.phoneOutputRadio) {
+                NotificationPreferences.OutputMode.PHONE_SPEAKER
+            } else {
+                NotificationPreferences.OutputMode.CAR
+            }
+            preferences.setOutputMode(outputMode)
+            AppRuntime.log.add("UI", "OUTPUT_MODE_CHANGED value=${outputMode.name}")
+            renderState()
+        }
+        val timingListener = object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                if (binding.maxWaitSeek.progress < binding.quietWaitSeek.progress) {
+                    if (seekBar === binding.quietWaitSeek) {
+                        binding.maxWaitSeek.progress = binding.quietWaitSeek.progress.coerceAtLeast(1)
+                    } else {
+                        binding.quietWaitSeek.progress = binding.maxWaitSeek.progress
+                    }
+                }
+                renderBatchTiming()
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                val quietMillis = binding.quietWaitSeek.progress * 1_000L
+                val maximumMillis = binding.maxWaitSeek.progress.coerceAtLeast(1) * 1_000L
+                preferences.setBatchTiming(quietMillis, maximumMillis)
+                AppRuntime.log.add(
+                    "UI",
+                    "BATCH_TIMING_CHANGED quietMs=$quietMillis maxMs=$maximumMillis",
+                )
+                toast(R.string.batch_timing_saved)
+            }
+        }
+        binding.quietWaitSeek.setOnSeekBarChangeListener(timingListener)
+        binding.maxWaitSeek.setOnSeekBarChangeListener(timingListener)
         binding.speakSampleButton.setOnClickListener {
             playSample()
         }
         binding.openLogsButton.setOnClickListener {
             startActivity(Intent(this, LogActivity::class.java))
+        }
+        binding.openHelpButton.setOnClickListener {
+            startActivity(Intent(this, HelpActivity::class.java))
+        }
+        binding.openAiSettingsButton.setOnClickListener {
+            startActivity(Intent(this, AiSettingsActivity::class.java))
         }
         binding.openDiagnosticsButton.setOnClickListener {
             startActivity(Intent(this, DiagnosticsActivity::class.java))
@@ -273,36 +323,8 @@ class MainActivity : AppCompatActivity() {
             )
     }
 
-    private fun showAppSelectionDialog() {
-        if (installedApps.isEmpty()) {
-            loadInstalledApps()
-            return
-        }
-        val current = preferences.snapshot().allowedPackages
-        val selected = BooleanArray(installedApps.size) { index ->
-            installedApps[index].packageName in current
-        }
-        AlertDialog.Builder(this)
-            .setTitle(R.string.allowed_apps_title)
-            .setMultiChoiceItems(
-                installedApps.map { "${it.label}\n${it.packageName}" }.toTypedArray(),
-                selected,
-            ) { _, which, checked ->
-                selected[which] = checked
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton(android.R.string.ok) { _, _ ->
-                val packages = installedApps.indices
-                    .filter { selected[it] }
-                    .mapTo(mutableSetOf()) { installedApps[it].packageName }
-                preferences.setAllowedPackages(packages)
-                AppRuntime.log.add("UI", "ALLOWED_APPS_CHANGED count=${packages.size}")
-                if (packages.isEmpty() && preferences.snapshot().enabled) {
-                    preferences.setEnabled(false)
-                }
-                renderState()
-            }
-            .show()
+    private fun openAppSelection() {
+        startActivity(Intent(this, AppSelectionActivity::class.java))
     }
 
     private fun renderState() {
@@ -316,7 +338,8 @@ class MainActivity : AppCompatActivity() {
         val setupComplete = access &&
             listenerConnected &&
             snapshot.allowedPackages.isNotEmpty() &&
-            bluetoothDevice != null &&
+            (snapshot.outputMode == NotificationPreferences.OutputMode.PHONE_SPEAKER ||
+                bluetoothDevice != null) &&
             engineState == MessageBroadcastManager.EngineState.READY
 
         setMasterSwitchChecked(snapshot.enabled)
@@ -333,6 +356,28 @@ class MainActivity : AppCompatActivity() {
             )
             AppRuntime.log.add("UI", "LOCK_SCREEN_POLICY skip=$checked")
         }
+        binding.outputModeGroup.setOnCheckedChangeListener(null)
+        binding.carOutputRadio.isChecked =
+            snapshot.outputMode == NotificationPreferences.OutputMode.CAR
+        binding.phoneOutputRadio.isChecked =
+            snapshot.outputMode == NotificationPreferences.OutputMode.PHONE_SPEAKER
+        binding.outputModeHint.setText(
+            if (snapshot.outputMode == NotificationPreferences.OutputMode.CAR) {
+                R.string.output_mode_hint_car
+            } else {
+                R.string.output_mode_hint_phone
+            },
+        )
+        binding.outputModeGroup.setOnCheckedChangeListener { _, checkedId ->
+            val outputMode = if (checkedId == R.id.phoneOutputRadio) {
+                NotificationPreferences.OutputMode.PHONE_SPEAKER
+            } else {
+                NotificationPreferences.OutputMode.CAR
+            }
+            preferences.setOutputMode(outputMode)
+            AppRuntime.log.add("UI", "OUTPUT_MODE_CHANGED value=${outputMode.name}")
+            renderState()
+        }
 
         binding.notificationAccessStatus.text = getString(
             when {
@@ -343,6 +388,8 @@ class MainActivity : AppCompatActivity() {
         )
         binding.openNotificationSettingsButton.visibility = if (access) View.GONE else View.VISIBLE
         binding.bluetoothStatus.text = when {
+            snapshot.outputMode == NotificationPreferences.OutputMode.PHONE_SPEAKER ->
+                getString(R.string.bluetooth_not_required)
             !bluetoothPermission -> getString(R.string.bluetooth_permission_missing)
             bluetoothDevice != null -> getString(
                 R.string.bluetooth_connected,
@@ -388,10 +435,24 @@ class MainActivity : AppCompatActivity() {
         )
         binding.speakSampleButton.isEnabled =
             snapshot.enabled &&
-                bluetoothPermission &&
-                bluetoothDevice != null &&
+                (snapshot.outputMode == NotificationPreferences.OutputMode.PHONE_SPEAKER ||
+                    (bluetoothPermission && bluetoothDevice != null)) &&
                 engineState == MessageBroadcastManager.EngineState.READY
+        binding.quietWaitSeek.progress = (snapshot.quietWaitMillis / 1_000L).toInt()
+        binding.maxWaitSeek.progress = (snapshot.maxWaitMillis / 1_000L).toInt()
+        renderBatchTiming()
         renderAllowedApps()
+    }
+
+    private fun renderBatchTiming() {
+        binding.quietWaitValue.text = getString(
+            R.string.seconds_value,
+            binding.quietWaitSeek.progress,
+        )
+        binding.maxWaitValue.text = getString(
+            R.string.seconds_value,
+            binding.maxWaitSeek.progress.coerceAtLeast(1),
+        )
     }
 
     private fun renderAllowedApps() {
@@ -431,7 +492,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun playSample() {
-        if (!hasBluetoothPermission()) {
+        if (
+            preferences.snapshot().outputMode == NotificationPreferences.OutputMode.CAR &&
+            !hasBluetoothPermission()
+        ) {
             bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
             return
         }

@@ -43,7 +43,9 @@ class AnnouncementForegroundService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        val snapshot = preferences.snapshot()
         if (
+            snapshot.outputMode == NotificationPreferences.OutputMode.CAR &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) !=
             PackageManager.PERMISSION_GRANTED
         ) {
@@ -61,8 +63,12 @@ class AnnouncementForegroundService : Service() {
                 this,
                 NOTIFICATION_ID,
                 buildNotification(),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                    if (snapshot.outputMode == NotificationPreferences.OutputMode.CAR) {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    } else {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    },
             )
         }.onFailure {
             preferences.setEnabled(false)

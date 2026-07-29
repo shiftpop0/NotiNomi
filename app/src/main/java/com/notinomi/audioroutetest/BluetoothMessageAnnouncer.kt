@@ -41,10 +41,41 @@ class BluetoothMessageAnnouncer(
     private val audioManager = appContext.getSystemService(AudioManager::class.java)
     private val keyguardManager = appContext.getSystemService(KeyguardManager::class.java)
     private val preferences = NotificationPreferences(appContext)
+    private val summarizer = DeepSeekSummarizer(appContext, log)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val queue = Channel<NotificationMessage>(capacity = QUEUE_CAPACITY)
+    private val queue = Channel<AnnouncementBatch>(capacity = QUEUE_CAPACITY)
     private val cancelledNotificationKeys = ConcurrentHashMap.newKeySet<String>()
     private val ttsReady = CompletableDeferred<Boolean>()
+    private val accumulator = MessageBatchAccumulator(
+        scope = scope,
+        timingProvider = {
+            val snapshot = preferences.snapshot()
+            MessageBatchAccumulator.Timing(
+                quietWaitMillis = snapshot.quietWaitMillis,
+                maxWaitMillis = snapshot.maxWaitMillis,
+            )
+        },
+        onBatchReady = { batch ->
+            val result = queue.trySend(batch)
+            if (result.isFailure) {
+                scope.launch {
+                    runCatching { queue.send(batch) }
+                        .onSuccess {
+                            log.add(
+                                "BROADCAST",
+                                "MESSAGE_BATCH_BACKPRESSURE_RESOLVED messageCount=${batch.messages.size}",
+                            )
+                        }
+                }
+            }
+            log.add(
+                "BROADCAST",
+                "MESSAGE_BATCH_SEALED accepted=${result.isSuccess} " +
+                    "messageCount=${batch.messages.size} reason=${batch.sealedReason} " +
+                    "queueCapacity=$QUEUE_CAPACITY",
+            )
+        },
+    )
 
     @Volatile
     private var textToSpeech: TextToSpeech? = null
@@ -56,7 +87,7 @@ class BluetoothMessageAnnouncer(
     private var currentUtteranceId: String? = null
 
     @Volatile
-    private var currentNotificationKey: String? = null
+    private var currentNotificationKeys: Set<String> = emptySet()
 
     @Volatile
     private var activeDeviceId: Int? = null
@@ -75,22 +106,57 @@ class BluetoothMessageAnnouncer(
                 log.exception("BROADCAST", "TTS_INITIALIZATION_FAILED", it)
             }
         scope.launch {
-            for (message in queue) {
+            val pending = mutableListOf<AnnouncementBatch>()
+            var preferredGroup: String? = null
+            var preferredStreak = 0
+            while (true) {
+                if (pending.isEmpty()) {
+                    val next = queue.receiveCatching().getOrNull() ?: break
+                    pending += next
+                }
+                while (true) {
+                    val ready = queue.tryReceive().getOrNull() ?: break
+                    pending += ready
+                }
+                val hasOtherGroup = pending.any { it.groupKey != preferredGroup }
+                val preferredIndex = pending.indexOfFirst { it.groupKey == preferredGroup }
+                val selectedIndex = if (
+                    preferredIndex >= 0 &&
+                    (!hasOtherGroup || preferredStreak < MAX_PREFERRED_GROUP_BATCHES)
+                ) {
+                    preferredIndex
+                } else {
+                    pending.indexOfFirst { it.groupKey != preferredGroup }
+                        .takeIf { it >= 0 }
+                        ?: 0
+                }
+                val batch = pending.removeAt(selectedIndex)
+                if (batch.groupKey == preferredGroup) {
+                    preferredStreak += 1
+                } else {
+                    preferredGroup = batch.groupKey
+                    preferredStreak = 1
+                }
                 AppAudioSession.mutex.withLock {
-                    announce(message)
+                    announce(batch)
                 }
             }
         }
     }
 
     override fun enqueue(message: NotificationMessage): Boolean {
-        val result = queue.trySend(message)
+        val isSample = message.packageName == appContext.packageName
+        if (!isSample && System.currentTimeMillis() - message.postedAtMillis > MAX_MESSAGE_AGE_MS) {
+            log.add("BROADCAST", "MESSAGE_SKIPPED reason=message_too_old_at_ingress")
+            return false
+        }
+        accumulator.submit(message)
         log.add(
             "BROADCAST",
-            "MESSAGE_QUEUED accepted=${result.isSuccess} package=${message.packageName} " +
+            "MESSAGE_QUEUED accepted=true package=${message.packageName} " +
                 "redacted=${message.redacted} queueCapacity=$QUEUE_CAPACITY",
         )
-        return result.isSuccess
+        return true
     }
 
     override fun cancel(notificationKey: String) {
@@ -98,10 +164,11 @@ class BluetoothMessageAnnouncer(
             cancelledNotificationKeys.clear()
         }
         cancelledNotificationKeys += notificationKey
-        if (notificationKey == currentNotificationKey) textToSpeech?.stop()
+        if (notificationKey in currentNotificationKeys) textToSpeech?.stop()
     }
 
     fun close() {
+        accumulator.close()
         queue.close()
         scope.cancel()
         currentUtterance?.complete(false)
@@ -146,27 +213,24 @@ class BluetoothMessageAnnouncer(
         }
     }
 
-    private suspend fun announce(message: NotificationMessage) {
-        val isSample = message.packageName == appContext.packageName
-        if (!isSample && System.currentTimeMillis() - message.postedAtMillis > MAX_MESSAGE_AGE_MS) {
-            log.add("BROADCAST", "MESSAGE_SKIPPED reason=message_too_old")
-            return
-        }
+    private suspend fun announce(batch: AnnouncementBatch) {
         val snapshot = preferences.snapshot()
-        if (!isSample && !snapshot.allows(message.packageName)) {
+        val messages = batch.messages.filter { message ->
+            val isSample = message.packageName == appContext.packageName
+            val allowed = isSample || snapshot.allows(message.packageName)
+            val notCancelled = message.notificationKey !in cancelledNotificationKeys
+            allowed && notCancelled
+        }
+        if (messages.isEmpty()) {
             log.add(
                 "BROADCAST",
-                "MESSAGE_SKIPPED reason=no_longer_allowed package=${message.packageName}",
+                "MESSAGE_SKIPPED reason=batch_empty_after_policy",
             )
             return
         }
-        if (message.notificationKey in cancelledNotificationKeys) {
-            cancelledNotificationKeys.remove(message.notificationKey)
-            log.add("BROADCAST", "MESSAGE_SKIPPED reason=notification_removed")
-            return
-        }
+        val message = messages.last()
         if (
-            !isSample &&
+            message.packageName != appContext.packageName &&
             keyguardManager.isDeviceLocked &&
             snapshot.lockScreenPolicy == NotificationPreferences.LockScreenPolicy.SKIP
         ) {
@@ -179,7 +243,9 @@ class BluetoothMessageAnnouncer(
             log.add("BROADCAST", "MESSAGE_SKIPPED reason=tts_unavailable")
             return
         }
+        val outputMode = snapshot.outputMode
         if (
+            outputMode == NotificationPreferences.OutputMode.CAR &&
             ContextCompat.checkSelfPermission(appContext, Manifest.permission.BLUETOOTH_CONNECT) !=
             PackageManager.PERMISSION_GRANTED
         ) {
@@ -193,16 +259,39 @@ class BluetoothMessageAnnouncer(
             )
             return
         }
+        val speechText = summarizer.summarizeOrFallback(
+            messages = messages,
+            fallback = buildBatchSpeechText(messages),
+        )
+        if (messages.any { it.notificationKey in cancelledNotificationKeys }) {
+            messages.forEach { cancelledNotificationKeys.remove(it.notificationKey) }
+            log.add("BROADCAST", "MESSAGE_SKIPPED reason=notification_removed_during_prepare")
+            return
+        }
+        messages.forEach { cancelledNotificationKeys.remove(it.notificationKey) }
 
-        val device = selectBluetoothCommunicationDevice()
+        val device = if (outputMode == NotificationPreferences.OutputMode.CAR) {
+            selectBluetoothCommunicationDevice()
+        } else {
+            selectPhoneSpeaker()
+        }
         if (device == null) {
-            log.add("BROADCAST", "MESSAGE_SKIPPED reason=no_bluetooth_communication_device")
+            log.add(
+                "BROADCAST",
+                "MESSAGE_SKIPPED reason=no_output_device mode=${outputMode.name}",
+            )
             return
         }
 
+        val routeAttributes = if (outputMode == NotificationPreferences.OutputMode.CAR) {
+            VOICE_ATTRIBUTES
+        } else {
+            PHONE_ATTRIBUTES
+        }
+        textToSpeech?.setAudioAttributes(routeAttributes)
         val previousMode = audioManager.mode
         val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-            .setAudioAttributes(VOICE_ATTRIBUTES)
+            .setAudioAttributes(routeAttributes)
             .setAcceptsDelayedFocusGain(false)
             .setOnAudioFocusChangeListener { change ->
                 log.add("BROADCAST", "AUDIO_FOCUS_CHANGED value=$change")
@@ -227,16 +316,17 @@ class BluetoothMessageAnnouncer(
             }
             log.add(
                 "BROADCAST",
-                "ROUTE_CONFIRMED ${DeviceSnapshot.run { device.description() }}",
+                "ROUTE_CONFIRMED mode=${outputMode.name} " +
+                    DeviceSnapshot.run { device.description() },
             )
 
-            currentNotificationKey = message.notificationKey
-            val spoken = speak(message.speechText)
+            currentNotificationKeys = messages.mapTo(mutableSetOf()) { it.notificationKey }
+            val spoken = speak(speechText)
             check(spoken) { "TTS utterance failed" }
             AppRuntime.setRecentMessage(message, appName(message.packageName))
             log.add(
                 "BROADCAST",
-                "MESSAGE_COMPLETED package=${message.packageName} " +
+                "MESSAGE_COMPLETED package=${message.packageName} messageCount=${messages.size} " +
                     "elapsedMs=${SystemClock.elapsedRealtime() - startedAt}",
             )
             delay(POST_SPEECH_HOLD_MS)
@@ -244,7 +334,7 @@ class BluetoothMessageAnnouncer(
             log.exception("BROADCAST", "MESSAGE_FAILED package=${message.packageName}", throwable)
         } finally {
             runCatching { textToSpeech?.stop() }
-            currentNotificationKey = null
+            currentNotificationKeys = emptySet()
             currentUtteranceId = null
             currentUtterance = null
             if (routeRequested && audioManager.communicationDevice?.id == device.id) {
@@ -290,6 +380,42 @@ class BluetoothMessageAnnouncer(
         }.onFailure {
             log.exception("BROADCAST", "DEVICE_ENUMERATION_FAILED", it)
         }.getOrNull()
+
+    private fun selectPhoneSpeaker(): AudioDeviceInfo? =
+        runCatching {
+            audioManager.availableCommunicationDevices.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+            }
+        }.onFailure {
+            log.exception("BROADCAST", "PHONE_SPEAKER_ENUMERATION_FAILED", it)
+        }.getOrNull()
+
+    private fun buildBatchSpeechText(messages: List<NotificationMessage>): String {
+        if (messages.size == 1) return messages.single().speechText
+        val conversation = messages.mapNotNull { it.conversation }.distinct().singleOrNull()
+        val sender = messages.mapNotNull { it.sender }.distinct().singleOrNull()
+        val contents = messages.joinToString("。") {
+            NotificationMessageParser.contentForSpeech(it.content)
+        }
+        return when {
+            sender != null && conversation != null ->
+                "$conversation，$sender 连续发来 ${messages.size} 条消息：$contents"
+
+            sender != null ->
+                "$sender 连续发来 ${messages.size} 条消息：$contents"
+
+            conversation != null ->
+                "$conversation 有 ${messages.size} 条新消息。" +
+                    messages.joinToString("。") {
+                        listOfNotNull(
+                            it.sender?.let { name -> "$name 说" },
+                            NotificationMessageParser.contentForSpeech(it.content),
+                        ).joinToString("，")
+                    }
+
+            else -> messages.joinToString("。") { it.speechText }
+        }
+    }
 
     private fun cleanupActiveAudioRoute() {
         val deviceId = activeDeviceId
@@ -349,6 +475,7 @@ class BluetoothMessageAnnouncer(
 
     private companion object {
         const val QUEUE_CAPACITY = 20
+        const val MAX_PREFERRED_GROUP_BATCHES = 2
         const val MAX_CANCELLED_KEYS = 256
         const val TTS_INIT_TIMEOUT_MS = 8_000L
         const val ROUTE_TIMEOUT_MS = 8_000L
@@ -356,6 +483,11 @@ class BluetoothMessageAnnouncer(
         const val POST_SPEECH_HOLD_MS = 350L
         const val MAX_MESSAGE_AGE_MS = 60_000L
         val VOICE_ATTRIBUTES: AudioAttributes = AudioAttributes.Builder()
+            .setLegacyStreamType(AudioManager.STREAM_VOICE_CALL)
+            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        val PHONE_ATTRIBUTES: AudioAttributes = AudioAttributes.Builder()
             .setLegacyStreamType(AudioManager.STREAM_VOICE_CALL)
             .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)

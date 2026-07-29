@@ -29,6 +29,7 @@ class NotificationMessageParser {
             sender = parsed.sender,
             content = parsed.content,
             eventTimeMillis = eventTime,
+            aggregateCount = parsed.aggregateCount,
         )
 
         return NotificationMessage(
@@ -48,6 +49,7 @@ class NotificationMessageParser {
             ),
             dedupeKey = dedupeKey,
             source = parsed.source,
+            aggregateCount = parsed.aggregateCount,
         )
     }
 
@@ -97,8 +99,15 @@ class NotificationMessageParser {
             return null
         }
 
+        val aggregate = if (packageName == NotificationPreferences.WECHAT_PACKAGE) {
+            unwrapWeChatAggregate(text)
+        } else {
+            null to text
+        }
+        val effectiveText = aggregate.second
+        if (effectiveText.isBlank()) return null
         val senderAndContent = if (packageName == NotificationPreferences.WECHAT_PACKAGE) {
-            splitLeadingSender(text)
+            splitLeadingSender(effectiveText)
         } else {
             null
         }
@@ -110,14 +119,16 @@ class NotificationMessageParser {
                 content = senderAndContent.second,
                 messageAtMillis = null,
                 source = NotificationMessage.Source.EXTRAS,
+                aggregateCount = aggregate.first,
             )
         } else {
             ParsedFields(
                 sender = title,
                 conversation = null,
-                content = text,
+                content = effectiveText,
                 messageAtMillis = null,
                 source = NotificationMessage.Source.EXTRAS,
+                aggregateCount = aggregate.first,
             )
         }
     }
@@ -128,6 +139,7 @@ class NotificationMessageParser {
         val content: String,
         val messageAtMillis: Long?,
         val source: NotificationMessage.Source,
+        val aggregateCount: Int? = null,
     )
 
     companion object {
@@ -140,6 +152,21 @@ class NotificationMessageParser {
             Regex(""".*\d+\s*个联系人.*\d+\s*条消息.*""")
         private val WECHAT_MESSAGE_COUNT_SUMMARY =
             Regex(""".*(?:收到|收到了)\s*\d+\s*条消息.*""")
+        private val WECHAT_AGGREGATE_PREFIX =
+            Regex("""^[\[【]\s*(\d+)\s*条\s*[\]】]\s*""")
+        private val PURE_DIGITS = Regex("""^\d+$""")
+        private val CHINESE_DIGITS = charArrayOf(
+            '零',
+            '一',
+            '二',
+            '三',
+            '四',
+            '五',
+            '六',
+            '七',
+            '八',
+            '九',
+        )
 
         @JvmStatic
         fun normalizeText(value: CharSequence?): String? {
@@ -164,6 +191,16 @@ class NotificationMessageParser {
         }
 
         @JvmStatic
+        fun unwrapWeChatAggregate(text: String): Pair<Int?, String> {
+            val normalized = normalizeText(text).orEmpty()
+            val match = WECHAT_AGGREGATE_PREFIX.find(normalized)
+                ?: return null to normalized
+            val count = match.groupValues.getOrNull(1)?.toIntOrNull()
+            val content = normalizeText(normalized.substring(match.range.last + 1)).orEmpty()
+            return count to content
+        }
+
+        @JvmStatic
         fun buildSpeechText(
             sender: String?,
             conversation: String?,
@@ -174,6 +211,24 @@ class NotificationMessageParser {
                 .orEmpty()
             val normalizedSender = normalizeText(sender)
             val normalizedConversation = normalizeText(conversation)
+            val spokenContent = contentForSpeech(normalizedContent)
+            val spokenDigits = spokenContent.takeIf { it.startsWith("数字") }
+
+            if (spokenDigits != null) {
+                val numericContent = "内容是$spokenDigits"
+                return when {
+                    normalizedConversation != null && normalizedSender != null ->
+                        "${normalizedConversation}，${normalizedSender}发来消息，$numericContent"
+
+                    normalizedSender != null ->
+                        "${normalizedSender}发来消息，$numericContent"
+
+                    normalizedConversation != null ->
+                        "${normalizedConversation}，消息$numericContent"
+
+                    else -> "消息$numericContent"
+                }
+            }
 
             return when {
                 normalizedConversation != null && normalizedSender != null ->
@@ -190,12 +245,23 @@ class NotificationMessageParser {
         }
 
         @JvmStatic
+        fun contentForSpeech(content: String): String {
+            val normalized = normalizeText(content).orEmpty()
+            if (!PURE_DIGITS.matches(normalized)) return normalized
+            val digits = normalized
+                .map { CHINESE_DIGITS[it.digitToInt()] }
+                .joinToString("、")
+            return "数字$digits"
+        }
+
+        @JvmStatic
         fun createDedupeKey(
             packageName: String,
             conversation: String?,
             sender: String?,
             content: String,
             eventTimeMillis: Long,
+            aggregateCount: Int? = null,
         ): String {
             val canonical = listOf(
                 packageName.trim().lowercase(),
@@ -203,6 +269,7 @@ class NotificationMessageParser {
                 normalizeText(sender).orEmpty(),
                 normalizeText(content).orEmpty(),
                 eventTimeMillis.toString(),
+                aggregateCount?.toString().orEmpty(),
             ).joinToString(separator = "\u001F")
             val digest = MessageDigest.getInstance("SHA-256")
                 .digest(canonical.toByteArray(StandardCharsets.UTF_8))

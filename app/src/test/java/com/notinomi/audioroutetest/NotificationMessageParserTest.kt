@@ -45,6 +45,22 @@ class NotificationMessageParserTest {
     }
 
     @Test
+    fun unwrapWeChatAggregate_removesCountBeforeSenderParsing() {
+        assertEquals(
+            2 to "July: test多条",
+            NotificationMessageParser.unwrapWeChatAggregate("[2条]July: test多条"),
+        )
+        assertEquals(
+            12 to "小明：收到",
+            NotificationMessageParser.unwrapWeChatAggregate("【 12 条 】 小明：收到"),
+        )
+        assertEquals(
+            null to "单条消息",
+            NotificationMessageParser.unwrapWeChatAggregate("单条消息"),
+        )
+    }
+
+    @Test
     fun buildSpeechText_includesConversationAndSenderWithoutDuplicatingThem() {
         assertEquals(
             "周末出游群，小明说，今晚七点出发",
@@ -60,6 +76,26 @@ class NotificationMessageParserTest {
                 sender = "小明",
                 conversation = null,
                 content = "收到",
+            ),
+        )
+    }
+
+    @Test
+    fun buildSpeechText_makesPureDigitsExplicit() {
+        assertEquals(
+            "好友1发来消息，内容是数字一",
+            NotificationMessageParser.buildSpeechText(
+                sender = "好友1",
+                conversation = null,
+                content = "1",
+            ),
+        )
+        assertEquals(
+            "好友发来消息，内容是数字一、二、三",
+            NotificationMessageParser.buildSpeechText(
+                sender = "好友",
+                conversation = null,
+                content = "123",
             ),
         )
     }

@@ -19,6 +19,7 @@ data class NotificationMessage(
     val speechText: String,
     val dedupeKey: String,
     val source: Source,
+    val aggregateCount: Int? = null,
     val redacted: Boolean = false,
 ) {
     enum class Source {

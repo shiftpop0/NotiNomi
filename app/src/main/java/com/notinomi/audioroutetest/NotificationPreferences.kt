@@ -17,11 +17,19 @@ class NotificationPreferences(context: Context) {
         ANNOUNCE_FULL,
     }
 
+    enum class OutputMode {
+        CAR,
+        PHONE_SPEAKER,
+    }
+
     data class Snapshot(
         val enabled: Boolean,
         val lockScreenPolicy: LockScreenPolicy,
         val allowedPackages: Set<String>,
         val targetDeviceName: String?,
+        val quietWaitMillis: Long,
+        val maxWaitMillis: Long,
+        val outputMode: OutputMode,
     ) {
         fun allows(packageName: String): Boolean =
             enabled && packageName in allowedPackages
@@ -42,12 +50,18 @@ class NotificationPreferences(context: Context) {
         val lockScreenPolicy = LockScreenPolicy.entries
             .firstOrNull { it.name == policyName }
             ?: LockScreenPolicy.SKIP
+        val outputMode = preferences.getString(KEY_OUTPUT_MODE, OutputMode.CAR.name)
+            ?.let { saved -> OutputMode.entries.firstOrNull { it.name == saved } }
+            ?: OutputMode.CAR
 
         return Snapshot(
             enabled = preferences.getBoolean(KEY_ENABLED, false),
             lockScreenPolicy = lockScreenPolicy,
             allowedPackages = allowedPackages,
             targetDeviceName = preferences.getString(KEY_TARGET_DEVICE_NAME, null),
+            quietWaitMillis = preferences.getLong(KEY_QUIET_WAIT_MILLIS, DEFAULT_QUIET_WAIT_MILLIS),
+            maxWaitMillis = preferences.getLong(KEY_MAX_WAIT_MILLIS, DEFAULT_MAX_WAIT_MILLIS),
+            outputMode = outputMode,
         )
     }
 
@@ -79,13 +93,32 @@ class NotificationPreferences(context: Context) {
         }
     }
 
+    fun setBatchTiming(quietWaitMillis: Long, maxWaitMillis: Long) {
+        require(quietWaitMillis in 0L..10_000L)
+        require(maxWaitMillis in 1_000L..30_000L)
+        require(maxWaitMillis >= quietWaitMillis)
+        preferences.edit {
+            putLong(KEY_QUIET_WAIT_MILLIS, quietWaitMillis)
+            putLong(KEY_MAX_WAIT_MILLIS, maxWaitMillis)
+        }
+    }
+
+    fun setOutputMode(outputMode: OutputMode) {
+        preferences.edit { putString(KEY_OUTPUT_MODE, outputMode.name) }
+    }
+
     companion object {
         const val WECHAT_PACKAGE = "com.tencent.mm"
+        const val DEFAULT_QUIET_WAIT_MILLIS = 2_000L
+        const val DEFAULT_MAX_WAIT_MILLIS = 5_000L
 
         private const val PREFERENCES_NAME = "notinomi_notification_preferences"
         private const val KEY_ENABLED = "announcement_enabled"
         private const val KEY_LOCK_SCREEN_POLICY = "lock_screen_policy"
         private const val KEY_ALLOWED_PACKAGES = "allowed_packages"
         private const val KEY_TARGET_DEVICE_NAME = "target_device_name"
+        private const val KEY_QUIET_WAIT_MILLIS = "quiet_wait_millis"
+        private const val KEY_MAX_WAIT_MILLIS = "max_wait_millis"
+        private const val KEY_OUTPUT_MODE = "output_mode"
     }
 }
