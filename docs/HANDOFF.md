@@ -1,0 +1,87 @@
+# NotiNomi 当前交接快照
+
+> 更新时间：2026-07-29
+> 当前分支：`1.0`
+> 首批实现提交：`fa4a477`
+
+## 当前目标
+
+执行 [1.0 优化计划](NOTINOMI_1_0_OPTIMIZATION_PLAN.md)，将首版通知播报升级为可累计、可总结、支持手机脱车调试的稳定产品链路。
+
+## 已完成
+
+- Test 0.2 车机播放和蓝牙麦克风链路实车验证；
+- 1.0 首版通知监听、允许列表、TTS/SCO 串行播报、日志导出；
+- 首轮真实日志分析；
+- 1.0 优化计划和工作记录机制；
+- 刘海/系统栏安全区适配；
+- 微信累计前缀、重复联系人和纯数字正文解析；
+- 可调双计时累计、封闭批次、同组优先和队列背压；
+- 车机播报与手机扬声器脱车调试模式；
+- 可搜索、多选、带图标且不展示包名的允许 App 页面；
+- 可搜索的离线帮助中心；
+- DeepSeek-V4-Flash 可选摘要、Keystore 密钥存储、连接测试和本地降级；
+- Debug 编译、17 项单元测试和 Android Lint 验证。
+
+## 正在进行
+
+- 优化版 APK 的小米 15 脱车真机验证；
+- 根据新的微信通知样本继续完善严格增量解析。
+
+## 下一阶段
+
+1. 安装 `app/build/outputs/apk/debug/app-debug.apk`；
+2. 真机检查刘海、安全区、允许 App 页面搜索/全选/保存和帮助搜索；
+3. 选择“手机调试”，验证无蓝牙时的单条、累计、纯数字和超长消息；
+4. 在 App 内临时配置测试密钥，执行连接测试和虚构消息摘要，确认日志不含正文或密钥；
+5. 连接车机，验证每个累计批次只暂停一次音乐且结束后恢复；
+6. 导出新日志与通知截图，再决定是否实现微信通知快照增量差分。
+
+## 阻塞与风险
+
+- 当前无构建阻塞；本机使用 Homebrew JDK 17 和 Android SDK 36；
+- 工作区有用户提供的未跟踪日志文件，开发时不得删除或覆盖；
+- DeepSeek 测试密钥不得写入仓库，真实联网测试必须显式注入或由用户在 App 内保存；
+- 本轮功能尚未做真机/实车验收，不能把编译通过等同于产品验收；
+- 微信严格增量差分需要更多实际通知样本，当前先覆盖已观察到的累计格式。
+
+## 当前工作区与产物
+
+- 代码和文档修改尚未提交；
+- 原始日志 `docs/2026_07_29_14_57_07_577.txt` 与
+  `docs/notinomi-log-20260729-213523.txt` 属于用户输入，不纳入代码提交；
+- Debug APK：`app/build/outputs/apk/debug/app-debug.apk`；
+- APK SHA-256：`39c12a89347217f3031174486e81e394c5b9d73280cb8dd869fc67d49f88b2a0`；
+- Lint 报告：`app/build/reports/lint-results-debug.html`。
+
+## 接手顺序
+
+1. 阅读 `NOTINOMI_1_0_OPTIMIZATION_PLAN.md`；
+2. 阅读 `WORKLOG.md` 最新条目；
+3. 检查 `git status --short`，保留用户日志；
+4. 继续当前计划中的首个未完成阶段；
+5. 每批结束后更新本文件和追加 `WORKLOG.md`。
+
+## 验证命令
+
+```bash
+JAVA_HOME=/opt/homebrew/opt/openjdk@17 \
+PATH=/opt/homebrew/opt/openjdk@17/bin:$PATH \
+./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon
+```
+
+提交前：
+
+```bash
+git diff --check
+git status --short
+```
+
+可选 DeepSeek 联网冒烟测试必须由调用进程临时注入密钥：
+
+```bash
+NOTINOMI_DEEPSEEK_TEST_API_KEY='仅在当前终端输入' \
+python3 scripts/connected_deepseek_test.py
+```
+
+不要把上述命令及真实值复制进工作日志、Shell 脚本或 Git。
