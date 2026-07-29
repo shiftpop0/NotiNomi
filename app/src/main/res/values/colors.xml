@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="notinomi_blue">#155EEF</color>
+    <color name="notinomi_blue_dark">#0B3B91</color>
+    <color name="danger">#B42318</color>
+    <color name="surface_soft">#F4F6F8</color>
+    <color name="text_primary">#172B4D</color>
+    <color name="white">#FFFFFF</color>
+</resources>
+

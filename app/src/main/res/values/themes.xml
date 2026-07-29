@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.NotiNomi" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="colorPrimary">@color/notinomi_blue</item>
+        <item name="colorPrimaryDark">@color/notinomi_blue_dark</item>
+        <item name="colorAccent">@color/notinomi_blue</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">@color/white</item>
+        <item name="android:navigationBarColor">@color/white</item>
+    </style>
+</resources>
+
