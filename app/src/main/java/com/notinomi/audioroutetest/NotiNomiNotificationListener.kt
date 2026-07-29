@@ -90,8 +90,23 @@ class NotiNomiNotificationListener : NotificationListenerService() {
     }
 
     override fun onNotificationRemoved(statusBarNotification: StatusBarNotification) {
+        if (
+            !::preferences.isInitialized ||
+            !preferences.snapshot().allows(statusBarNotification.packageName)
+        ) {
+            return
+        }
         deduplicator.forgetNotification(statusBarNotification.key)
-        MessageBroadcastCoordinatorRegistry.cancel(statusBarNotification.key)
+        MessageBroadcastCoordinatorRegistry.cancel(
+            notificationKey = statusBarNotification.key,
+            postedAtMillis = statusBarNotification.postTime,
+        )
+        AppRuntime.log.add(
+            TAG,
+            "NOTIFICATION_REMOVED package=${statusBarNotification.packageName} " +
+                "postAgeMs=${(System.currentTimeMillis() - statusBarNotification.postTime)
+                    .coerceAtLeast(0L)}",
+        )
     }
 
     override fun onDestroy() {

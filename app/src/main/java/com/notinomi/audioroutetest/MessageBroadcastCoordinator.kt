@@ -10,7 +10,7 @@ import kotlinx.coroutines.flow.asStateFlow
  */
 interface MessageBroadcastCoordinator {
     fun enqueue(message: NotificationMessage): Boolean
-    fun cancel(notificationKey: String) = Unit
+    fun cancel(notificationKey: String, postedAtMillis: Long) = Unit
 }
 
 object MessageBroadcastCoordinatorRegistry : MessageBroadcastCoordinator {
@@ -20,8 +20,8 @@ object MessageBroadcastCoordinatorRegistry : MessageBroadcastCoordinator {
     override fun enqueue(message: NotificationMessage): Boolean =
         delegate?.enqueue(message) ?: false
 
-    override fun cancel(notificationKey: String) {
-        delegate?.cancel(notificationKey)
+    override fun cancel(notificationKey: String, postedAtMillis: Long) {
+        delegate?.cancel(notificationKey, postedAtMillis)
     }
 
     fun install(coordinator: MessageBroadcastCoordinator) {
@@ -67,8 +67,8 @@ object MessageBroadcastManager : MessageBroadcastCoordinator {
     override fun enqueue(message: NotificationMessage): Boolean =
         announcer?.enqueue(message) ?: false
 
-    override fun cancel(notificationKey: String) {
-        announcer?.cancel(notificationKey)
+    override fun cancel(notificationKey: String, postedAtMillis: Long) {
+        announcer?.cancel(notificationKey, postedAtMillis)
     }
 
     @Synchronized

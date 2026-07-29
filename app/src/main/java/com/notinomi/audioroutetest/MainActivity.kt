@@ -1,6 +1,7 @@
 package com.notinomi.audioroutetest
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Typeface
@@ -111,7 +112,8 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         if (
             preferences.snapshot().lockScreenPolicy ==
-            NotificationPreferences.LockScreenPolicy.SKIP
+            NotificationPreferences.LockScreenPolicy.SKIP &&
+            getSystemService(KeyguardManager::class.java).isDeviceLocked
         ) {
             AppRuntime.clearRecentMessage()
         }

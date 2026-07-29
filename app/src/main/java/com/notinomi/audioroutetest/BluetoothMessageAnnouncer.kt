@@ -14,7 +14,6 @@ import android.speech.tts.UtteranceProgressListener
 import androidx.core.content.ContextCompat
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -44,7 +43,7 @@ class BluetoothMessageAnnouncer(
     private val summarizer = DeepSeekSummarizer(appContext, log)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val queue = Channel<AnnouncementBatch>(capacity = QUEUE_CAPACITY)
-    private val cancelledNotificationKeys = ConcurrentHashMap.newKeySet<String>()
+    private val cancellationTracker = NotificationCancellationTracker()
     private val ttsReady = CompletableDeferred<Boolean>()
     private val accumulator = MessageBatchAccumulator(
         scope = scope,
@@ -87,7 +86,7 @@ class BluetoothMessageAnnouncer(
     private var currentUtteranceId: String? = null
 
     @Volatile
-    private var currentNotificationKeys: Set<String> = emptySet()
+    private var currentNotificationInstances: List<NotificationMessage> = emptyList()
 
     @Volatile
     private var activeDeviceId: Int? = null
@@ -159,12 +158,22 @@ class BluetoothMessageAnnouncer(
         return true
     }
 
-    override fun cancel(notificationKey: String) {
-        if (cancelledNotificationKeys.size >= MAX_CANCELLED_KEYS) {
-            cancelledNotificationKeys.clear()
+    override fun cancel(notificationKey: String, postedAtMillis: Long) {
+        cancellationTracker.markRemoved(notificationKey, postedAtMillis)
+        if (
+            currentNotificationInstances.any {
+                it.notificationKey == notificationKey &&
+                    it.postedAtMillis <= postedAtMillis
+            }
+        ) {
+            textToSpeech?.stop()
         }
-        cancelledNotificationKeys += notificationKey
-        if (notificationKey in currentNotificationKeys) textToSpeech?.stop()
+        log.add(
+            "BROADCAST",
+            "NOTIFICATION_CANCELLED postAgeMs=" +
+                "${(System.currentTimeMillis() - postedAtMillis).coerceAtLeast(0L)} " +
+                "trackedKeys=${cancellationTracker.size()}",
+        )
     }
 
     fun close() {
@@ -176,7 +185,7 @@ class BluetoothMessageAnnouncer(
         runCatching { textToSpeech?.shutdown() }
         textToSpeech = null
         cleanupActiveAudioRoute()
-        cancelledNotificationKeys.clear()
+        cancellationTracker.clear()
         log.add("BROADCAST", "ANNOUNCER_CLOSED")
     }
 
@@ -218,13 +227,15 @@ class BluetoothMessageAnnouncer(
         val messages = batch.messages.filter { message ->
             val isSample = message.packageName == appContext.packageName
             val allowed = isSample || snapshot.allows(message.packageName)
-            val notCancelled = message.notificationKey !in cancelledNotificationKeys
+            val notCancelled = !cancellationTracker.isRemoved(message)
             allowed && notCancelled
         }
         if (messages.isEmpty()) {
             log.add(
                 "BROADCAST",
-                "MESSAGE_SKIPPED reason=batch_empty_after_policy",
+                "MESSAGE_SKIPPED reason=batch_empty_after_policy " +
+                    "inputCount=${batch.messages.size} " +
+                    "cancelledCount=${batch.messages.count(cancellationTracker::isRemoved)}",
             )
             return
         }
@@ -263,12 +274,10 @@ class BluetoothMessageAnnouncer(
             messages = messages,
             fallback = buildBatchSpeechText(messages),
         )
-        if (messages.any { it.notificationKey in cancelledNotificationKeys }) {
-            messages.forEach { cancelledNotificationKeys.remove(it.notificationKey) }
+        if (messages.any(cancellationTracker::isRemoved)) {
             log.add("BROADCAST", "MESSAGE_SKIPPED reason=notification_removed_during_prepare")
             return
         }
-        messages.forEach { cancelledNotificationKeys.remove(it.notificationKey) }
 
         val device = if (outputMode == NotificationPreferences.OutputMode.CAR) {
             selectBluetoothCommunicationDevice()
@@ -320,8 +329,16 @@ class BluetoothMessageAnnouncer(
                     DeviceSnapshot.run { device.description() },
             )
 
-            currentNotificationKeys = messages.mapTo(mutableSetOf()) { it.notificationKey }
+            currentNotificationInstances = messages
+            if (messages.any(cancellationTracker::isRemoved)) {
+                log.add("BROADCAST", "MESSAGE_SKIPPED reason=notification_removed_before_speech")
+                return
+            }
             val spoken = speak(speechText)
+            if (!spoken && messages.any(cancellationTracker::isRemoved)) {
+                log.add("BROADCAST", "MESSAGE_SKIPPED reason=notification_removed_during_speech")
+                return
+            }
             check(spoken) { "TTS utterance failed" }
             AppRuntime.setRecentMessage(message, appName(message.packageName))
             log.add(
@@ -334,7 +351,7 @@ class BluetoothMessageAnnouncer(
             log.exception("BROADCAST", "MESSAGE_FAILED package=${message.packageName}", throwable)
         } finally {
             runCatching { textToSpeech?.stop() }
-            currentNotificationKeys = emptySet()
+            currentNotificationInstances = emptyList()
             currentUtteranceId = null
             currentUtterance = null
             if (routeRequested && audioManager.communicationDevice?.id == device.id) {
@@ -476,7 +493,6 @@ class BluetoothMessageAnnouncer(
     private companion object {
         const val QUEUE_CAPACITY = 20
         const val MAX_PREFERRED_GROUP_BATCHES = 2
-        const val MAX_CANCELLED_KEYS = 256
         const val TTS_INIT_TIMEOUT_MS = 8_000L
         const val ROUTE_TIMEOUT_MS = 8_000L
         const val SPEECH_TIMEOUT_MS = 45_000L
