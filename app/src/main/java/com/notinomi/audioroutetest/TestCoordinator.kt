@@ -111,7 +111,9 @@ class TestCoordinator(
         }
         runningJob = scope.launch {
             runMutex.withLock {
-                execute(kind, selectedDevice, rtiEnabled, duckProfile)
+                AppAudioSession.mutex.withLock {
+                    execute(kind, selectedDevice, rtiEnabled, duckProfile)
+                }
             }
         }
         return true

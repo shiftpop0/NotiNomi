@@ -3,8 +3,16 @@
     <color name="notinomi_blue">#155EEF</color>
     <color name="notinomi_blue_dark">#0B3B91</color>
     <color name="danger">#B42318</color>
+    <color name="screen_background">#F6F8FB</color>
+    <color name="surface">#FFFFFF</color>
     <color name="surface_soft">#F4F6F8</color>
     <color name="text_primary">#172B4D</color>
+    <color name="text_secondary">#667085</color>
+    <color name="divider">#E4E7EC</color>
+    <color name="success">#067647</color>
+    <color name="success_soft">#ECFDF3</color>
+    <color name="warning">#B54708</color>
+    <color name="warning_soft">#FFFAEB</color>
+    <color name="brand_soft">#EEF4FF</color>
     <color name="white">#FFFFFF</color>
 </resources>
-

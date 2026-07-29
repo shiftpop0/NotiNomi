@@ -1,85 +1,79 @@
 package com.notinomi.audioroutetest
 
 import android.Manifest
-import android.content.ClipData
-import android.content.ClipboardManager
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Typeface
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
-import android.text.method.ScrollingMovementMethod
-import android.widget.ArrayAdapter
+import android.provider.Settings
+import android.view.View
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.notinomi.audioroutetest.databinding.ActivityMainBinding
-import kotlinx.coroutines.flow.collect
+import java.text.Collator
+import java.text.DateFormat
+import java.util.Date
+import java.util.Locale
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
+    private data class AppEntry(
+        val packageName: String,
+        val label: String,
+    )
+
     private lateinit var binding: ActivityMainBinding
     private lateinit var audioManager: AudioManager
-    private lateinit var coordinator: TestCoordinator
-    private val testLog = TestLog()
-    private var communicationDevices: List<AudioDeviceInfo> = emptyList()
+    private lateinit var preferences: NotificationPreferences
+    private var installedApps: List<AppEntry> = emptyList()
+    private var renderingMasterSwitch = false
     private var deviceCallbackRegistered = false
-    private var pendingTest: TestCoordinator.TestKind? = null
-    private var latestCaptureState = CaptureUiState()
+    private var pendingEnableAfterNotificationPermission = false
+
+    private val deviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            renderState()
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            renderState()
+        }
+    }
 
     private val bluetoothPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        if (granted) {
-            registerDeviceCallback()
-            refreshDevices()
-            runPendingTestIfReady()
-        } else {
-            testLog.add("SYSTEM", "BLUETOOTH_CONNECT_PERMISSION denied")
-            pendingTest = null
-            toast(R.string.permission_nearby_needed)
-            refreshDevices()
-        }
+        AppRuntime.log.add("UI", "BLUETOOTH_CONNECT_PERMISSION granted=$granted")
+        if (granted) registerDeviceCallback()
+        renderState()
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        if (granted) {
-            runPendingTestIfReady()
+        AppRuntime.log.add("UI", "POST_NOTIFICATIONS_PERMISSION granted=$granted")
+        if (pendingEnableAfterNotificationPermission && granted) {
+            pendingEnableAfterNotificationPermission = false
+            setBroadcastEnabled(true)
         } else {
-            testLog.add("SYSTEM", "POST_NOTIFICATIONS_PERMISSION denied")
-            pendingTest = null
-            toast(R.string.permission_notification_needed)
-        }
-    }
-
-    private val microphonePermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        if (granted) {
-            runPendingTestIfReady()
-        } else {
-            testLog.add("SYSTEM", "RECORD_AUDIO_PERMISSION denied")
-            pendingTest = null
-            toast(R.string.permission_microphone_needed)
-        }
-    }
-
-    private val deviceCallback = object : AudioDeviceCallback() {
-        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
-            testLog.add("SYSTEM", "AUDIO_DEVICES_ADDED count=${addedDevices.size}")
-            refreshDevices()
-        }
-
-        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
-            testLog.add("SYSTEM", "AUDIO_DEVICES_REMOVED count=${removedDevices.size}")
-            refreshDevices()
+            pendingEnableAfterNotificationPermission = false
+            setMasterSwitchChecked(false)
+            if (!granted) toast(R.string.permission_notification_needed)
         }
     }
 
@@ -88,35 +82,36 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
         audioManager = getSystemService(AudioManager::class.java)
-        coordinator = TestCoordinator(applicationContext, testLog)
+        preferences = NotificationPreferences(applicationContext)
 
-        binding.logText.movementMethod = ScrollingMovementMethod()
-        binding.environmentText.text = coordinator.environmentText()
-        binding.duckProfileSpinner.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_dropdown_item,
-            TestCoordinator.DuckProfile.entries.map { it.label },
-        )
-        binding.duckProfileSpinner.setSelection(
-            TestCoordinator.DuckProfile.entries.indexOf(TestCoordinator.DuckProfile.NAVIGATION),
-        )
         bindActions()
-        observeState()
-
-        testLog.add("SYSTEM", "SAFETY parked_only=true")
-        if (hasBluetoothPermission()) {
-            registerDeviceCallback()
-            refreshDevices()
-        } else {
-            refreshDevices()
-            bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
-        }
+        observeRuntime()
+        loadInstalledApps()
+        if (hasBluetoothPermission()) registerDeviceCallback()
+        AppRuntime.log.add("SYSTEM", "PRODUCT_UI_STARTED version=${BuildConfig.VERSION_NAME}")
     }
 
     override fun onResume() {
         super.onResume()
-        binding.environmentText.text = coordinator.environmentText()
-        if (hasBluetoothPermission()) refreshDevices()
+        if (hasBluetoothPermission()) registerDeviceCallback()
+        if (
+            preferences.snapshot().enabled &&
+            MessageBroadcastManager.engineState.value ==
+            MessageBroadcastManager.EngineState.NOT_INITIALIZED
+        ) {
+            AnnouncementForegroundService.start(this)
+        }
+        renderState()
+    }
+
+    override fun onStop() {
+        if (
+            preferences.snapshot().lockScreenPolicy ==
+            NotificationPreferences.LockScreenPolicy.SKIP
+        ) {
+            AppRuntime.clearRecentMessage()
+        }
+        super.onStop()
     }
 
     override fun onDestroy() {
@@ -124,126 +119,108 @@ class MainActivity : AppCompatActivity() {
             runCatching { audioManager.unregisterAudioDeviceCallback(deviceCallback) }
             deviceCallbackRegistered = false
         }
-        coordinator.close()
         super.onDestroy()
     }
 
-    override fun onStop() {
-        if (::coordinator.isInitialized && coordinator.state.value != TestCoordinator.State.IDLE) {
-            coordinator.forceCleanup("activity_left_foreground")
-        }
-        super.onStop()
-    }
-
     private fun bindActions() {
-        binding.refreshButton.setOnClickListener {
-            if (ensureBluetoothPermission()) refreshDevices()
+        binding.masterSwitch.setOnCheckedChangeListener { _, checked ->
+            if (renderingMasterSwitch) return@setOnCheckedChangeListener
+            if (checked && !hasNotificationAccess()) {
+                setMasterSwitchChecked(false)
+                toast(R.string.notification_access_required)
+                openNotificationSettings()
+                return@setOnCheckedChangeListener
+            }
+            if (checked && preferences.snapshot().allowedPackages.isEmpty()) {
+                setMasterSwitchChecked(false)
+                toast(R.string.select_at_least_one_app)
+                showAppSelectionDialog()
+                return@setOnCheckedChangeListener
+            }
+            if (checked && !hasBluetoothPermission()) {
+                setMasterSwitchChecked(false)
+                bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                return@setOnCheckedChangeListener
+            }
+            val selectedDevice = if (checked) selectedBluetoothDevice() else null
+            if (checked && selectedDevice == null) {
+                setMasterSwitchChecked(false)
+                showBluetoothDeviceDialog()
+                return@setOnCheckedChangeListener
+            }
+            if (checked && preferences.snapshot().targetDeviceName == null) {
+                preferences.setTargetDeviceName(selectedDevice?.productName?.toString())
+            }
+            if (checked && !hasPostNotificationsPermission()) {
+                pendingEnableAfterNotificationPermission = true
+                setMasterSwitchChecked(false)
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return@setOnCheckedChangeListener
+            }
+            setBroadcastEnabled(checked)
         }
-        binding.rtiSwitch.setOnCheckedChangeListener { _, checked ->
-            testLog.add("SYSTEM", "RTI_CONDITION changed=$checked")
+
+        binding.openNotificationSettingsButton.setOnClickListener {
+            openNotificationSettings()
         }
-        binding.testMediaButton.setOnClickListener {
-            requestStart(TestCoordinator.TestKind.MEDIA)
+        binding.bluetoothStatus.setOnClickListener {
+            if (!hasBluetoothPermission()) {
+                bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+            } else {
+                showBluetoothDeviceDialog()
+            }
         }
-        binding.testCommunicationButton.setOnClickListener {
-            requestStart(TestCoordinator.TestKind.COMMUNICATION)
+        binding.rescanAppsButton.setOnClickListener {
+            if (installedApps.isEmpty()) loadInstalledApps() else showAppSelectionDialog()
         }
-        binding.testDuckButton.setOnClickListener {
-            requestStart(TestCoordinator.TestKind.DUCK)
+        binding.pauseOnLockSwitch.setOnCheckedChangeListener { _, checked ->
+            preferences.setLockScreenPolicy(
+                if (checked) {
+                    NotificationPreferences.LockScreenPolicy.SKIP
+                } else {
+                    NotificationPreferences.LockScreenPolicy.ANNOUNCE_FULL
+                },
+            )
+            AppRuntime.log.add("UI", "LOCK_SCREEN_POLICY skip=$checked")
         }
-        binding.testDirectDuplexButton.setOnClickListener {
-            requestStart(TestCoordinator.TestKind.DIRECT_DUPLEX)
+        binding.speakSampleButton.setOnClickListener {
+            playSample()
         }
-        binding.testTelecomButton.setOnClickListener {
-            requestStart(TestCoordinator.TestKind.TELECOM_DUPLEX)
+        binding.openLogsButton.setOnClickListener {
+            startActivity(Intent(this, LogActivity::class.java))
         }
-        binding.stopButton.setOnClickListener {
-            coordinator.forceCleanup("user_stop_button")
-        }
-        binding.copyLogButton.setOnClickListener {
-            val clipboard = getSystemService(ClipboardManager::class.java)
-            clipboard.setPrimaryClip(ClipData.newPlainText("NotiNomi 测试日志", testLog.text()))
-            toast(R.string.log_copied)
-        }
-        binding.clearLogButton.setOnClickListener {
-            testLog.clear()
-            testLog.add("SYSTEM", "LOG_CLEARED")
-        }
-        binding.playCaptureButton.setOnClickListener {
-            if (!coordinator.playLastCapture()) toast(R.string.no_capture_available)
-        }
-        binding.deleteCaptureButton.setOnClickListener {
-            val deleted = coordinator.deleteLastCapture()
-            toast(if (deleted) R.string.capture_deleted else R.string.capture_delete_failed)
+        binding.openDiagnosticsButton.setOnClickListener {
+            startActivity(Intent(this, DiagnosticsActivity::class.java))
         }
     }
 
-    private fun observeState() {
+    private fun observeRuntime() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
-                    coordinator.state.collect { state ->
-                        binding.statusText.text = getString(R.string.status_format, state.label)
-                        val idle = state == TestCoordinator.State.IDLE
-                        binding.testMediaButton.isEnabled = idle
-                        binding.testCommunicationButton.isEnabled = idle
-                        binding.testDuckButton.isEnabled = idle
-                        binding.testDirectDuplexButton.isEnabled = idle
-                        binding.testTelecomButton.isEnabled = idle
-                        binding.deviceSpinner.isEnabled = idle
-                        binding.duckProfileSpinner.isEnabled = idle
-                        binding.refreshButton.isEnabled = idle
-                        binding.rtiSwitch.isEnabled = idle
-                        binding.playCaptureButton.isEnabled =
-                            idle && latestCaptureState.hasRecording
-                        binding.deleteCaptureButton.isEnabled =
-                            idle && latestCaptureState.hasRecording
-                        binding.environmentText.text = coordinator.environmentText()
+                    MessageBroadcastManager.engineState.collect {
+                        renderState()
                     }
                 }
                 launch {
-                    coordinator.captureState.collect { captureState ->
-                        latestCaptureState = captureState
-                        binding.microphoneLevel.progress = (
-                            ((captureState.levelDb + 60f) / 60f) * 100f
-                            ).toInt().coerceIn(0, 100)
-                        binding.captureStatusText.text = getString(
-                            R.string.capture_status_format,
-                            captureState.status,
-                            captureState.preferredInput,
-                            captureState.actualInput,
-                            getString(
-                                if (captureState.bluetoothConfirmed) {
-                                    R.string.value_yes
-                                } else {
-                                    R.string.value_no
-                                },
-                            ),
-                            getString(
-                                if (captureState.inputActivityDetected) {
-                                    R.string.value_yes
-                                } else {
-                                    R.string.value_no
-                                },
-                            ),
-                            captureState.levelDb,
-                            captureState.bytesCaptured,
-                        )
-                        val idle = coordinator.state.value == TestCoordinator.State.IDLE
-                        binding.playCaptureButton.isEnabled =
-                            idle && captureState.hasRecording
-                        binding.deleteCaptureButton.isEnabled =
-                            idle && captureState.hasRecording
+                    AppRuntime.notificationListenerConnected.collect {
+                        renderState()
                     }
                 }
                 launch {
-                    testLog.lines.collect { lines ->
-                        binding.logText.text = lines.joinToString(separator = "\n")
-                        binding.logText.post {
-                            val layout = binding.logText.layout ?: return@post
-                            val scroll = layout.getLineTop(binding.logText.lineCount) -
-                                binding.logText.height
-                            binding.logText.scrollTo(0, scroll.coerceAtLeast(0))
+                    AppRuntime.recentMessage.collect { recent ->
+                        binding.recentMessageText.text = if (recent == null) {
+                            getString(R.string.recent_message_empty)
+                        } else {
+                            val time = DateFormat.getTimeInstance(DateFormat.SHORT)
+                                .format(Date(recent.completedAtMillis))
+                            getString(
+                                R.string.recent_message_format,
+                                recent.appName,
+                                time,
+                                listOfNotNull(recent.sender, recent.content)
+                                    .joinToString("："),
+                            )
                         }
                     }
                 }
@@ -251,140 +228,335 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun requestStart(kind: TestCoordinator.TestKind) {
-        pendingTest = kind
-        runPendingTestIfReady()
+    private fun loadInstalledApps() {
+        binding.appsLoadingProgress.visibility = View.VISIBLE
+        binding.rescanAppsButton.isEnabled = false
+        lifecycleScope.launch {
+            installedApps = withContext(Dispatchers.Default) {
+                queryLaunchableApps()
+            }
+            binding.appsLoadingProgress.visibility = View.GONE
+            binding.rescanAppsButton.isEnabled = true
+            AppRuntime.log.add("UI", "APP_LIST_LOADED count=${installedApps.size}")
+            renderAllowedApps()
+        }
     }
 
-    private fun runPendingTestIfReady() {
-        val kind = pendingTest ?: return
-        if (kind.requiresBluetooth() && !ensureBluetoothPermission()) return
-        if (kind.requiresMicrophone() && !hasMicrophonePermission()) {
-            microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-            return
-        }
-        if (
-            kind == TestCoordinator.TestKind.TELECOM_DUPLEX &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            !hasNotificationPermission()
-        ) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            return
-        }
-        pendingTest = null
-        val selected = selectedCommunicationDevice()
-        if (kind.requiresSelectedDevice() && selected == null) {
-            testLog.add(
-                "TEST-${kind.number}",
-                "START_REJECTED reason=no_bluetooth_communication_endpoint",
+    private fun queryLaunchableApps(): List<AppEntry> {
+        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val activities = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.queryIntentActivities(
+                launcherIntent,
+                PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong()),
             )
-            toast(R.string.no_communication_device)
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL)
+        }
+        val collator = Collator.getInstance(Locale.SIMPLIFIED_CHINESE)
+        return activities
+            .mapNotNull { resolveInfo ->
+                val packageName = resolveInfo.activityInfo?.packageName ?: return@mapNotNull null
+                if (packageName == this.packageName) return@mapNotNull null
+                AppEntry(
+                    packageName = packageName,
+                    label = resolveInfo.loadLabel(packageManager).toString().ifBlank { packageName },
+                )
+            }
+            .distinctBy(AppEntry::packageName)
+            .sortedWith(
+                compareByDescending<AppEntry> {
+                    it.packageName == NotificationPreferences.WECHAT_PACKAGE
+                }.thenComparator { first, second ->
+                    collator.compare(first.label, second.label)
+                },
+            )
+    }
+
+    private fun showAppSelectionDialog() {
+        if (installedApps.isEmpty()) {
+            loadInstalledApps()
             return
         }
-        coordinator.start(
-            kind = kind,
-            selectedDevice = selected,
-            rtiEnabled = binding.rtiSwitch.isChecked,
-            duckProfile = selectedDuckProfile(),
-        )
-    }
-
-    private fun refreshDevices() {
-        val previousId = selectedCommunicationDevice()?.id
-        communicationDevices = if (hasBluetoothPermission()) {
-            runCatching {
-                audioManager.availableCommunicationDevices
-                    .filter {
-                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
-                    }
-                    .sortedBy { if (it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) 0 else 1 }
-            }.onFailure {
-                testLog.exception("SYSTEM", "REFRESH_DEVICES_FAILED", it)
-            }.getOrDefault(emptyList())
-        } else {
-            emptyList()
+        val current = preferences.snapshot().allowedPackages
+        val selected = BooleanArray(installedApps.size) { index ->
+            installedApps[index].packageName in current
         }
-
-        val labels = if (communicationDevices.isEmpty()) {
-            listOf(getString(R.string.no_communication_device))
-        } else {
-            communicationDevices.map { device ->
-                DeviceSnapshot.run { device.description() }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.allowed_apps_title)
+            .setMultiChoiceItems(
+                installedApps.map { "${it.label}\n${it.packageName}" }.toTypedArray(),
+                selected,
+            ) { _, which, checked ->
+                selected[which] = checked
             }
-        }
-        binding.deviceSpinner.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_dropdown_item,
-            labels,
-        )
-        if (communicationDevices.size == 1) {
-            binding.deviceSpinner.setSelection(0)
-        } else {
-            previousId?.let { id ->
-                communicationDevices.indexOfFirst { it.id == id }
-                    .takeIf { it >= 0 }
-                    ?.let(binding.deviceSpinner::setSelection)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                val packages = installedApps.indices
+                    .filter { selected[it] }
+                    .mapTo(mutableSetOf()) { installedApps[it].packageName }
+                preferences.setAllowedPackages(packages)
+                AppRuntime.log.add("UI", "ALLOWED_APPS_CHANGED count=${packages.size}")
+                if (packages.isEmpty() && preferences.snapshot().enabled) {
+                    preferences.setEnabled(false)
+                }
+                renderState()
             }
+            .show()
+    }
+
+    private fun renderState() {
+        if (!::preferences.isInitialized || !::binding.isInitialized) return
+        val snapshot = preferences.snapshot()
+        val access = hasNotificationAccess()
+        val listenerConnected = AppRuntime.notificationListenerConnected.value
+        val bluetoothPermission = hasBluetoothPermission()
+        val bluetoothDevice = if (bluetoothPermission) selectedBluetoothDevice() else null
+        val engineState = MessageBroadcastManager.engineState.value
+        val setupComplete = access &&
+            listenerConnected &&
+            snapshot.allowedPackages.isNotEmpty() &&
+            bluetoothDevice != null &&
+            engineState == MessageBroadcastManager.EngineState.READY
+
+        setMasterSwitchChecked(snapshot.enabled)
+        binding.pauseOnLockSwitch.setOnCheckedChangeListener(null)
+        binding.pauseOnLockSwitch.isChecked =
+            snapshot.lockScreenPolicy == NotificationPreferences.LockScreenPolicy.SKIP
+        binding.pauseOnLockSwitch.setOnCheckedChangeListener { _, checked ->
+            preferences.setLockScreenPolicy(
+                if (checked) {
+                    NotificationPreferences.LockScreenPolicy.SKIP
+                } else {
+                    NotificationPreferences.LockScreenPolicy.ANNOUNCE_FULL
+                },
+            )
+            AppRuntime.log.add("UI", "LOCK_SCREEN_POLICY skip=$checked")
         }
-        binding.environmentText.text = coordinator.environmentText()
-        testLog.add("SYSTEM", "COMMUNICATION_DEVICE_LIST count=${communicationDevices.size}")
+
+        binding.notificationAccessStatus.text = getString(
+            when {
+                !access -> R.string.notification_access_missing
+                listenerConnected -> R.string.notification_access_granted
+                else -> R.string.notification_listener_connecting
+            },
+        )
+        binding.openNotificationSettingsButton.visibility = if (access) View.GONE else View.VISIBLE
+        binding.bluetoothStatus.text = when {
+            !bluetoothPermission -> getString(R.string.bluetooth_permission_missing)
+            bluetoothDevice != null -> getString(
+                R.string.bluetooth_connected,
+                bluetoothDevice.productName?.toString().orEmpty().ifBlank { "车机" },
+            )
+            availableBluetoothDevices().size > 1 ->
+                getString(R.string.bluetooth_target_required)
+            else -> getString(R.string.bluetooth_disconnected)
+        }
+        binding.ttsStatus.text = when (engineState) {
+            MessageBroadcastManager.EngineState.READY -> getString(R.string.tts_ready)
+            MessageBroadcastManager.EngineState.UNAVAILABLE -> getString(R.string.tts_unavailable)
+            else -> getString(R.string.tts_checking)
+        }
+
+        val status = when {
+            snapshot.enabled && setupComplete -> Triple(
+                R.string.status_ready,
+                R.string.status_summary_ready,
+                true,
+            )
+            snapshot.enabled -> Triple(
+                R.string.status_setup_needed,
+                R.string.status_summary_setup,
+                false,
+            )
+            else -> Triple(
+                R.string.status_paused,
+                R.string.status_summary_paused,
+                false,
+            )
+        }
+        binding.broadcastStatusPill.setText(status.first)
+        binding.statusSummaryText.setText(status.second)
+        binding.broadcastStatusPill.setBackgroundResource(
+            if (status.third) R.drawable.bg_status_ready else R.drawable.bg_status_attention,
+        )
+        binding.broadcastStatusPill.setTextColor(
+            ContextCompat.getColor(
+                this,
+                if (status.third) R.color.success else R.color.warning,
+            ),
+        )
+        binding.speakSampleButton.isEnabled =
+            snapshot.enabled &&
+                bluetoothPermission &&
+                bluetoothDevice != null &&
+                engineState == MessageBroadcastManager.EngineState.READY
+        renderAllowedApps()
     }
 
-    private fun selectedCommunicationDevice(): AudioDeviceInfo? {
-        val index = binding.deviceSpinner.selectedItemPosition
-        return communicationDevices.getOrNull(index)
+    private fun renderAllowedApps() {
+        if (!::binding.isInitialized || !::preferences.isInitialized) return
+        val selectedPackages = preferences.snapshot().allowedPackages
+        val entriesByPackage = installedApps.associateBy(AppEntry::packageName)
+        val names = selectedPackages.map { packageName ->
+            entriesByPackage[packageName]?.label ?: packageName
+        }.sorted()
+        binding.selectedAppsSummaryText.text = if (names.isEmpty()) {
+            getString(R.string.allowed_apps_empty)
+        } else {
+            getString(
+                R.string.allowed_apps_summary,
+                names.size,
+                names.take(4).joinToString("、") +
+                    if (names.size > 4) "…" else "",
+            )
+        }
+
+        binding.allowedAppsContainer.removeAllViews()
+        names.forEach { name ->
+            binding.allowedAppsContainer.addView(
+                TextView(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    )
+                    setPadding(dp(4), dp(12), dp(4), dp(12))
+                    text = getString(R.string.allowed_app_row, name)
+                    setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                    textSize = 14f
+                    setTypeface(typeface, Typeface.BOLD)
+                },
+            )
+        }
     }
 
-    private fun ensureBluetoothPermission(): Boolean {
-        if (hasBluetoothPermission()) return true
-        bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
-        return false
+    private fun playSample() {
+        if (!hasBluetoothPermission()) {
+            bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+            return
+        }
+        val now = System.currentTimeMillis()
+        val sample = NotificationMessage(
+            packageName = packageName,
+            notificationKey = "sample-$now",
+            notificationId = 0,
+            notificationTag = "sample",
+            postedAtMillis = now,
+            messageAtMillis = now,
+            sender = "NotiNomi",
+            conversation = null,
+            content = getString(R.string.sample_message),
+            speechText = getString(R.string.sample_message),
+            dedupeKey = "sample-$now",
+            source = NotificationMessage.Source.EXTRAS,
+        )
+        if (MessageBroadcastManager.enqueue(sample)) {
+            toast(R.string.sample_queued)
+        }
     }
+
+    private fun openNotificationSettings() {
+        AppRuntime.log.add("UI", "OPEN_NOTIFICATION_LISTENER_SETTINGS")
+        startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+    }
+
+    private fun hasNotificationAccess(): Boolean =
+        packageName in NotificationManagerCompat.getEnabledListenerPackages(this)
 
     private fun hasBluetoothPermission(): Boolean =
-        ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.BLUETOOTH_CONNECT,
-        ) == PackageManager.PERMISSION_GRANTED
+        ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) ==
+            PackageManager.PERMISSION_GRANTED
 
-    private fun hasNotificationPermission(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
-        return ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.POST_NOTIFICATIONS,
-        ) == PackageManager.PERMISSION_GRANTED
+    private fun hasPostNotificationsPermission(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun availableBluetoothDevices(): List<AudioDeviceInfo> {
+        if (!hasBluetoothPermission()) return emptyList()
+        return runCatching {
+            audioManager.availableCommunicationDevices.filter {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+            }
+        }.getOrDefault(emptyList())
     }
 
-    private fun hasMicrophonePermission(): Boolean =
-        ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.RECORD_AUDIO,
-        ) == PackageManager.PERMISSION_GRANTED
+    private fun selectedBluetoothDevice(): AudioDeviceInfo? {
+        val devices = availableBluetoothDevices()
+        val targetName = preferences.snapshot().targetDeviceName
+        return if (targetName != null) {
+            devices.firstOrNull { it.productName?.toString() == targetName }
+        } else {
+            devices.singleOrNull()
+        }
+    }
 
-    private fun selectedDuckProfile(): TestCoordinator.DuckProfile =
-        TestCoordinator.DuckProfile.entries.getOrElse(
-            binding.duckProfileSpinner.selectedItemPosition,
-        ) { TestCoordinator.DuckProfile.NAVIGATION }
-
-    private fun TestCoordinator.TestKind.requiresBluetooth(): Boolean =
-        this == TestCoordinator.TestKind.COMMUNICATION ||
-            this == TestCoordinator.TestKind.DIRECT_DUPLEX ||
-            this == TestCoordinator.TestKind.TELECOM_DUPLEX
-
-    private fun TestCoordinator.TestKind.requiresSelectedDevice(): Boolean =
-        this == TestCoordinator.TestKind.COMMUNICATION ||
-            this == TestCoordinator.TestKind.DIRECT_DUPLEX
-
-    private fun TestCoordinator.TestKind.requiresMicrophone(): Boolean =
-        this == TestCoordinator.TestKind.DIRECT_DUPLEX ||
-            this == TestCoordinator.TestKind.TELECOM_DUPLEX
+    private fun showBluetoothDeviceDialog() {
+        val devices = availableBluetoothDevices()
+        if (devices.isEmpty()) {
+            toast(R.string.no_communication_device)
+            renderState()
+            return
+        }
+        if (devices.size == 1) {
+            preferences.setTargetDeviceName(devices.single().productName?.toString())
+            AppRuntime.log.add("UI", "TARGET_DEVICE_SELECTED single=true")
+            renderState()
+            return
+        }
+        val targetName = preferences.snapshot().targetDeviceName
+        val checked = devices.indexOfFirst { it.productName?.toString() == targetName }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.select_bluetooth_target)
+            .setSingleChoiceItems(
+                devices.map {
+                    DeviceSnapshot.run { it.description() }
+                }.toTypedArray(),
+                checked,
+            ) { dialog, which ->
+                preferences.setTargetDeviceName(devices[which].productName?.toString())
+                AppRuntime.log.add("UI", "TARGET_DEVICE_SELECTED single=false")
+                dialog.dismiss()
+                renderState()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
 
     private fun registerDeviceCallback() {
-        if (deviceCallbackRegistered) return
+        if (deviceCallbackRegistered || !hasBluetoothPermission()) return
         audioManager.registerAudioDeviceCallback(deviceCallback, null)
         deviceCallbackRegistered = true
     }
+
+    private fun setMasterSwitchChecked(checked: Boolean) {
+        renderingMasterSwitch = true
+        binding.masterSwitch.isChecked = checked
+        renderingMasterSwitch = false
+    }
+
+    private fun setBroadcastEnabled(enabled: Boolean) {
+        preferences.setEnabled(enabled)
+        if (enabled) {
+            AnnouncementForegroundService.start(this)
+        } else {
+            AnnouncementForegroundService.stop(this)
+            AppRuntime.clearRecentMessage()
+        }
+        AppRuntime.log.add("UI", "BROADCAST_ENABLED value=$enabled")
+        toast(
+            if (enabled) {
+                R.string.broadcast_enabled_toast
+            } else {
+                R.string.broadcast_disabled_toast
+            },
+        )
+        renderState()
+    }
+
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
 
     private fun toast(resourceId: Int) {
         Toast.makeText(this, resourceId, Toast.LENGTH_LONG).show()
