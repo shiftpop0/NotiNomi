@@ -224,13 +224,13 @@ class BluetoothMessageAnnouncer(
 
     private suspend fun announce(batch: AnnouncementBatch) {
         val snapshot = preferences.snapshot()
-        val messages = batch.messages.filter { message ->
+        val rawMessages = batch.messages.filter { message ->
             val isSample = message.packageName == appContext.packageName
             val allowed = isSample || snapshot.allows(message.packageName)
             val notCancelled = !cancellationTracker.isRemoved(message)
             allowed && notCancelled
         }
-        if (messages.isEmpty()) {
+        if (rawMessages.isEmpty()) {
             log.add(
                 "BROADCAST",
                 "MESSAGE_SKIPPED reason=batch_empty_after_policy " +
@@ -238,6 +238,17 @@ class BluetoothMessageAnnouncer(
                     "cancelledCount=${batch.messages.count(cancellationTracker::isRemoved)}",
             )
             return
+        }
+        val messages = rawMessages.map { message ->
+            if (message.packageName == appContext.packageName) {
+                message
+            } else {
+                AnnouncementPrivacyPolicy.apply(
+                    message = message,
+                    snapshot = snapshot,
+                    appName = appName(message.packageName),
+                )
+            }
         }
         val message = messages.last()
         if (
@@ -270,7 +281,11 @@ class BluetoothMessageAnnouncer(
             )
             return
         }
-        val speechText = summarizer.summarizeOrFallback(
+        val localSpeech = AnnouncementPrivacyPolicy.countOnlySpeech(
+            messages = messages,
+            appName = appName(message.packageName),
+        )
+        val speechText = localSpeech ?: summarizer.summarizeOrFallback(
             messages = messages,
             fallback = buildBatchSpeechText(messages),
         )
@@ -340,7 +355,20 @@ class BluetoothMessageAnnouncer(
                 return
             }
             check(spoken) { "TTS utterance failed" }
-            AppRuntime.setRecentMessage(message, appName(message.packageName))
+            val recentMessage = if (
+                snapshot.privacyModeEnabled &&
+                message.packageName != appContext.packageName
+            ) {
+                message.copy(
+                    sender = null,
+                    conversation = null,
+                    content = speechText,
+                    speechText = speechText,
+                )
+            } else {
+                message
+            }
+            AppRuntime.setRecentMessage(recentMessage, appName(message.packageName))
             log.add(
                 "BROADCAST",
                 "MESSAGE_COMPLETED package=${message.packageName} messageCount=${messages.size} " +

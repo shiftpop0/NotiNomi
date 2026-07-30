@@ -16,17 +16,37 @@ class DeepSeekSettings(context: Context) {
         val enabled: Boolean,
         val longMessageThreshold: Int,
         val hasApiKey: Boolean,
+        val summaryStyle: AiPromptPolicy.SummaryStyle,
+        val customInstruction: String,
     )
 
     private val appContext = context.applicationContext
     private val preferences = appContext.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
     private val credentials = DeepSeekCredentialStore(appContext)
 
-    fun snapshot(): Snapshot = Snapshot(
-        enabled = preferences.getBoolean(KEY_ENABLED, false),
-        longMessageThreshold = preferences.getInt(KEY_LONG_THRESHOLD, DEFAULT_LONG_THRESHOLD),
-        hasApiKey = credentials.read() != null,
-    )
+    fun snapshot(): Snapshot {
+        val savedStyle = preferences.getString(
+            KEY_SUMMARY_STYLE,
+            AiPromptPolicy.SummaryStyle.NATURAL.name,
+        )
+        return Snapshot(
+            enabled = preferences.getBoolean(KEY_ENABLED, false),
+            longMessageThreshold = preferences.getInt(
+                KEY_LONG_THRESHOLD,
+                DEFAULT_LONG_THRESHOLD,
+            ),
+            hasApiKey = credentials.read() != null,
+            summaryStyle = AiPromptPolicy.SummaryStyle.entries
+                .firstOrNull { it.name == savedStyle }
+                ?: AiPromptPolicy.SummaryStyle.NATURAL,
+            customInstruction = AiPromptPolicy.sanitizeCustomInstruction(
+                preferences.getString(
+                    KEY_CUSTOM_INSTRUCTION,
+                    AiPromptPolicy.DEFAULT_CUSTOM_INSTRUCTION,
+                ).orEmpty(),
+            ),
+        )
+    }
 
     fun setEnabled(enabled: Boolean) {
         preferences.edit { putBoolean(KEY_ENABLED, enabled) }
@@ -35,6 +55,23 @@ class DeepSeekSettings(context: Context) {
     fun setLongMessageThreshold(threshold: Int) {
         require(threshold in 80..1_000)
         preferences.edit { putInt(KEY_LONG_THRESHOLD, threshold) }
+    }
+
+    fun setSummaryStyle(style: AiPromptPolicy.SummaryStyle) {
+        preferences.edit { putString(KEY_SUMMARY_STYLE, style.name) }
+    }
+
+    fun setCustomInstruction(instruction: String) {
+        preferences.edit {
+            putString(
+                KEY_CUSTOM_INSTRUCTION,
+                AiPromptPolicy.sanitizeCustomInstruction(instruction),
+            )
+        }
+    }
+
+    fun restoreDefaultCustomInstruction() {
+        preferences.edit { remove(KEY_CUSTOM_INSTRUCTION) }
     }
 
     fun saveApiKey(apiKey: String) {
@@ -55,6 +92,8 @@ class DeepSeekSettings(context: Context) {
         private const val PREFERENCES_NAME = "notinomi_deepseek_settings"
         private const val KEY_ENABLED = "enabled"
         private const val KEY_LONG_THRESHOLD = "long_message_threshold"
+        private const val KEY_SUMMARY_STYLE = "summary_style"
+        private const val KEY_CUSTOM_INSTRUCTION = "custom_instruction"
     }
 }
 

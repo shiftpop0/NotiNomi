@@ -4,57 +4,58 @@ import android.Manifest
 import android.app.KeyguardManager
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Typeface
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
-import android.view.View
-import android.widget.LinearLayout
-import android.widget.SeekBar
-import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
-import com.notinomi.audioroutetest.databinding.ActivityMainBinding
+import com.notinomi.audioroutetest.ui.AiConnectionState
+import com.notinomi.audioroutetest.ui.AppInfo
+import com.notinomi.audioroutetest.ui.NotiNomiApp
+import com.notinomi.audioroutetest.ui.NotiNomiTheme
+import com.notinomi.audioroutetest.ui.ProductActions
+import com.notinomi.audioroutetest.ui.ProductUiState
+import androidx.compose.ui.graphics.asImageBitmap
 import java.text.Collator
-import java.text.DateFormat
-import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
-    private data class AppEntry(
-        val packageName: String,
-        val label: String,
-    )
-
-    private lateinit var binding: ActivityMainBinding
     private lateinit var audioManager: AudioManager
     private lateinit var preferences: NotificationPreferences
-    private var installedApps: List<AppEntry> = emptyList()
-    private var renderingMasterSwitch = false
+    private lateinit var aiSettings: DeepSeekSettings
+
+    private var apps: List<AppInfo> = emptyList()
+    private var appsLoading = true
     private var deviceCallbackRegistered = false
     private var pendingEnableAfterNotificationPermission = false
+    private var aiConnectionState = AiConnectionState.IDLE
+    private var uiState by mutableStateOf<ProductUiState?>(null)
 
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
-            renderState()
+            refreshUiState()
         }
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
-            renderState()
+            refreshUiState()
         }
     }
 
@@ -62,8 +63,16 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         AppRuntime.log.add("UI", "BLUETOOTH_CONNECT_PERMISSION granted=$granted")
-        if (granted) registerDeviceCallback()
-        renderState()
+        if (granted) {
+            registerDeviceCallback()
+            if (preferences.snapshot().enabled) {
+                AnnouncementForegroundService.start(this)
+            }
+            showBluetoothDeviceDialog()
+        } else {
+            toast("需要蓝牙权限才能选择车机输出")
+        }
+        refreshUiState()
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -75,42 +84,58 @@ class MainActivity : AppCompatActivity() {
             setBroadcastEnabled(true)
         } else {
             pendingEnableAfterNotificationPermission = false
-            setMasterSwitchChecked(false)
-            if (!granted) toast(R.string.permission_notification_needed)
+            if (!granted) toast("需要通知权限才能保持播报服务运行")
+            refreshUiState()
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        binding = ActivityMainBinding.inflate(layoutInflater)
-        setContentView(binding.root)
-        binding.root.applySafeDrawingInsets()
         audioManager = getSystemService(AudioManager::class.java)
         preferences = NotificationPreferences(applicationContext)
+        aiSettings = DeepSeekSettings(applicationContext)
+        refreshUiState()
 
-        bindActions()
+        setContentView(
+            androidx.compose.ui.platform.ComposeView(this).apply {
+                setContent {
+                    NotiNomiTheme {
+                        uiState?.let { state ->
+                            NotiNomiApp(
+                                state = state,
+                                actions = productActions(),
+                            )
+                        }
+                    }
+                }
+            },
+        )
+
         observeRuntime()
         loadInstalledApps()
         if (hasBluetoothPermission()) registerDeviceCallback()
-        AppRuntime.log.add("SYSTEM", "PRODUCT_UI_STARTED version=${BuildConfig.VERSION_NAME}")
+        AppRuntime.log.add("SYSTEM", "PRODUCT_UI_V2_STARTED version=${BuildConfig.VERSION_NAME}")
     }
 
     override fun onResume() {
         super.onResume()
-        if (hasBluetoothPermission()) registerDeviceCallback()
-        if (
-            preferences.snapshot().enabled &&
-            MessageBroadcastManager.engineState.value ==
-            MessageBroadcastManager.EngineState.NOT_INITIALIZED
-        ) {
-            AnnouncementForegroundService.start(this)
+        if (::preferences.isInitialized) {
+            if (hasBluetoothPermission()) registerDeviceCallback()
+            if (
+                preferences.snapshot().enabled &&
+                MessageBroadcastManager.engineState.value ==
+                MessageBroadcastManager.EngineState.NOT_INITIALIZED
+            ) {
+                AnnouncementForegroundService.start(this)
+            }
+            refreshUiState()
         }
-        renderState()
     }
 
     override fun onStop() {
         if (
+            ::preferences.isInitialized &&
             preferences.snapshot().lockScreenPolicy ==
             NotificationPreferences.LockScreenPolicy.SKIP &&
             getSystemService(KeyguardManager::class.java).isDeviceLocked
@@ -128,173 +153,150 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    private fun bindActions() {
-        binding.masterSwitch.setOnCheckedChangeListener { _, checked ->
-            if (renderingMasterSwitch) return@setOnCheckedChangeListener
-            if (checked && !hasNotificationAccess()) {
-                setMasterSwitchChecked(false)
-                toast(R.string.notification_access_required)
-                openNotificationSettings()
-                return@setOnCheckedChangeListener
-            }
-            if (checked && preferences.snapshot().allowedPackages.isEmpty()) {
-                setMasterSwitchChecked(false)
-                toast(R.string.select_at_least_one_app)
-                openAppSelection()
-                return@setOnCheckedChangeListener
-            }
-            val carMode =
-                preferences.snapshot().outputMode == NotificationPreferences.OutputMode.CAR
-            if (checked && carMode && !hasBluetoothPermission()) {
-                setMasterSwitchChecked(false)
-                bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
-                return@setOnCheckedChangeListener
-            }
-            val selectedDevice = if (checked && carMode) selectedBluetoothDevice() else null
-            if (checked && carMode && selectedDevice == null) {
-                setMasterSwitchChecked(false)
-                showBluetoothDeviceDialog()
-                return@setOnCheckedChangeListener
-            }
-            if (checked && preferences.snapshot().targetDeviceName == null) {
-                preferences.setTargetDeviceName(selectedDevice?.productName?.toString())
-            }
-            if (checked && !hasPostNotificationsPermission()) {
-                pendingEnableAfterNotificationPermission = true
-                setMasterSwitchChecked(false)
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                return@setOnCheckedChangeListener
-            }
-            setBroadcastEnabled(checked)
-        }
-
-        binding.openNotificationSettingsButton.setOnClickListener {
-            openNotificationSettings()
-        }
-        binding.bluetoothStatus.setOnClickListener {
-            if (!hasBluetoothPermission()) {
-                bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
-            } else {
-                showBluetoothDeviceDialog()
-            }
-        }
-        binding.rescanAppsButton.setOnClickListener {
-            openAppSelection()
-        }
-        binding.pauseOnLockSwitch.setOnCheckedChangeListener { _, checked ->
-            preferences.setLockScreenPolicy(
-                if (checked) {
-                    NotificationPreferences.LockScreenPolicy.SKIP
-                } else {
-                    NotificationPreferences.LockScreenPolicy.ANNOUNCE_FULL
-                },
-            )
-            AppRuntime.log.add("UI", "LOCK_SCREEN_POLICY skip=$checked")
-        }
-        binding.outputModeGroup.setOnCheckedChangeListener { _, checkedId ->
-            val outputMode = if (checkedId == R.id.phoneOutputRadio) {
-                NotificationPreferences.OutputMode.PHONE_SPEAKER
-            } else {
-                NotificationPreferences.OutputMode.CAR
-            }
+    private fun productActions() = ProductActions(
+        onSetEnabled = ::requestBroadcastEnabled,
+        onOpenNotificationAccess = ::openNotificationSettings,
+        onSelectDevice = ::requestDeviceSelection,
+        onPlaySample = ::playSample,
+        onSetAppAllowed = { packageName, allowed ->
+            preferences.setPackageAllowed(packageName, allowed)
+            AppRuntime.log.add("UI", "ALLOWED_APP_CHANGED allowed=$allowed")
+            refreshUiState()
+        },
+        onSetAllowedApps = { packages ->
+            preferences.setAllowedPackages(packages)
+            AppRuntime.log.add("UI", "ALLOWED_APPS_REPLACED count=${packages.size}")
+            refreshUiState()
+        },
+        onReloadApps = ::loadInstalledApps,
+        onSetOutputMode = { outputMode ->
             preferences.setOutputMode(outputMode)
             AppRuntime.log.add("UI", "OUTPUT_MODE_CHANGED value=${outputMode.name}")
-            renderState()
-        }
-        val timingListener = object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                if (!fromUser) return
-                if (binding.maxWaitSeek.progress < binding.quietWaitSeek.progress) {
-                    if (seekBar === binding.quietWaitSeek) {
-                        binding.maxWaitSeek.progress = binding.quietWaitSeek.progress.coerceAtLeast(1)
-                    } else {
-                        binding.quietWaitSeek.progress = binding.maxWaitSeek.progress
-                    }
-                }
-                renderBatchTiming()
+            refreshUiState()
+        },
+        onSetReplayMissedOnReconnect = { enabled ->
+            preferences.setReplayMissedOnReconnect(enabled)
+            AppRuntime.log.add("UI", "REPLAY_MISSED_ON_RECONNECT value=$enabled")
+            refreshUiState()
+        },
+        onSetBatchTiming = { quietMillis, maximumMillis ->
+            preferences.setBatchTiming(quietMillis, maximumMillis)
+            AppRuntime.log.add(
+                "UI",
+                "BATCH_TIMING_CHANGED quietMs=$quietMillis maxMs=$maximumMillis",
+            )
+            refreshUiState()
+        },
+        onSetAiEnabled = { enabled ->
+            aiSettings.setEnabled(enabled)
+            AppRuntime.log.add("AI", "AI_SUMMARY_ENABLED value=$enabled")
+            refreshUiState()
+        },
+        onSaveApiKey = { apiKey ->
+            if (apiKey.isBlank()) {
+                toast("请输入 API Key")
+            } else {
+                aiSettings.saveApiKey(apiKey)
+                aiConnectionState = AiConnectionState.IDLE
+                AppRuntime.log.add("AI", "API_KEY_CONFIGURED value=true")
+                toast("API Key 已加密保存")
+                refreshUiState()
             }
-
-            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                val quietMillis = binding.quietWaitSeek.progress * 1_000L
-                val maximumMillis = binding.maxWaitSeek.progress.coerceAtLeast(1) * 1_000L
-                preferences.setBatchTiming(quietMillis, maximumMillis)
-                AppRuntime.log.add(
-                    "UI",
-                    "BATCH_TIMING_CHANGED quietMs=$quietMillis maxMs=$maximumMillis",
-                )
-                toast(R.string.batch_timing_saved)
+        },
+        onDeleteApiKey = {
+            aiSettings.deleteApiKey()
+            aiConnectionState = AiConnectionState.IDLE
+            AppRuntime.log.add("AI", "API_KEY_CONFIGURED value=false")
+            refreshUiState()
+        },
+        onTestAiConnection = ::testAiConnection,
+        onSetAiThreshold = { threshold ->
+            aiSettings.setLongMessageThreshold(threshold)
+            AppRuntime.log.add("AI", "LONG_MESSAGE_THRESHOLD value=$threshold")
+            refreshUiState()
+        },
+        onSetAiStyle = { style ->
+            aiSettings.setSummaryStyle(style)
+            AppRuntime.log.add("AI", "SUMMARY_STYLE value=${style.name}")
+            refreshUiState()
+        },
+        onSetCustomInstruction = { instruction ->
+            aiSettings.setCustomInstruction(instruction)
+            AppRuntime.log.add(
+                "AI",
+                "CUSTOM_INSTRUCTION_UPDATED chars=${instruction.trim().length}",
+            )
+            toast("自定义播报要求已保存")
+            refreshUiState()
+        },
+        onRestoreCustomInstruction = {
+            aiSettings.restoreDefaultCustomInstruction()
+            AppRuntime.log.add("AI", "CUSTOM_INSTRUCTION_RESTORED")
+            refreshUiState()
+        },
+        onSetPrivacyMode = { enabled ->
+            preferences.setPrivacyModeEnabled(enabled)
+            AppRuntime.log.add("UI", "PRIVACY_MODE value=$enabled")
+            refreshUiState()
+        },
+        onSetPrivacyFields = { announceSender, announceContent ->
+            preferences.setPrivacyAnnouncementFields(
+                announceSender = announceSender,
+                announceContent = announceContent,
+            )
+            AppRuntime.log.add(
+                "UI",
+                "PRIVACY_FIELDS sender=$announceSender content=$announceContent",
+            )
+            refreshUiState()
+        },
+        onSetLockPolicy = { policy ->
+            preferences.setLockScreenPolicy(policy)
+            AppRuntime.log.add("UI", "LOCK_SCREEN_POLICY value=${policy.name}")
+            refreshUiState()
+        },
+        onOpenVoiceSettings = {
+            runCatching {
+                startActivity(Intent("com.android.settings.TTS_SETTINGS"))
+            }.onFailure {
+                toast("无法打开系统语音设置")
             }
-        }
-        binding.quietWaitSeek.setOnSeekBarChangeListener(timingListener)
-        binding.maxWaitSeek.setOnSeekBarChangeListener(timingListener)
-        binding.speakSampleButton.setOnClickListener {
-            playSample()
-        }
-        binding.openLogsButton.setOnClickListener {
-            startActivity(Intent(this, LogActivity::class.java))
-        }
-        binding.openHelpButton.setOnClickListener {
-            startActivity(Intent(this, HelpActivity::class.java))
-        }
-        binding.openAiSettingsButton.setOnClickListener {
-            startActivity(Intent(this, AiSettingsActivity::class.java))
-        }
-        binding.openDiagnosticsButton.setOnClickListener {
+        },
+        onOpenHelp = { startActivity(Intent(this, HelpActivity::class.java)) },
+        onOpenLogs = { startActivity(Intent(this, LogActivity::class.java)) },
+        onOpenDiagnostics = {
             startActivity(Intent(this, DiagnosticsActivity::class.java))
-        }
-    }
+        },
+    )
 
     private fun observeRuntime() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
-                    MessageBroadcastManager.engineState.collect {
-                        renderState()
-                    }
+                    MessageBroadcastManager.engineState.collect { refreshUiState() }
                 }
                 launch {
-                    AppRuntime.notificationListenerConnected.collect {
-                        renderState()
-                    }
+                    AppRuntime.notificationListenerConnected.collect { refreshUiState() }
                 }
                 launch {
-                    AppRuntime.recentMessage.collect { recent ->
-                        binding.recentMessageText.text = if (recent == null) {
-                            getString(R.string.recent_message_empty)
-                        } else {
-                            val time = DateFormat.getTimeInstance(DateFormat.SHORT)
-                                .format(Date(recent.completedAtMillis))
-                            getString(
-                                R.string.recent_message_format,
-                                recent.appName,
-                                time,
-                                listOfNotNull(recent.sender, recent.content)
-                                    .joinToString("："),
-                            )
-                        }
-                    }
+                    AppRuntime.recentMessage.collect { refreshUiState() }
                 }
             }
         }
     }
 
     private fun loadInstalledApps() {
-        binding.appsLoadingProgress.visibility = View.VISIBLE
-        binding.rescanAppsButton.isEnabled = false
+        appsLoading = true
+        refreshUiState()
         lifecycleScope.launch {
-            installedApps = withContext(Dispatchers.Default) {
-                queryLaunchableApps()
-            }
-            binding.appsLoadingProgress.visibility = View.GONE
-            binding.rescanAppsButton.isEnabled = true
-            AppRuntime.log.add("UI", "APP_LIST_LOADED count=${installedApps.size}")
-            renderAllowedApps()
+            apps = withContext(Dispatchers.Default) { queryLaunchableApps() }
+            appsLoading = false
+            AppRuntime.log.add("UI", "APP_LIST_LOADED count=${apps.size}")
+            refreshUiState()
         }
     }
 
-    private fun queryLaunchableApps(): List<AppEntry> {
+    private fun queryLaunchableApps(): List<AppInfo> {
         val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val activities = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             packageManager.queryIntentActivities(
@@ -310,14 +312,20 @@ class MainActivity : AppCompatActivity() {
             .mapNotNull { resolveInfo ->
                 val packageName = resolveInfo.activityInfo?.packageName ?: return@mapNotNull null
                 if (packageName == this.packageName) return@mapNotNull null
-                AppEntry(
+                AppInfo(
                     packageName = packageName,
-                    label = resolveInfo.loadLabel(packageManager).toString().ifBlank { packageName },
+                    label = resolveInfo.loadLabel(packageManager).toString()
+                        .ifBlank { packageName },
+                    icon = runCatching {
+                        resolveInfo.loadIcon(packageManager)
+                            .toBitmap(width = 96, height = 96)
+                            .asImageBitmap()
+                    }.getOrNull(),
                 )
             }
-            .distinctBy(AppEntry::packageName)
+            .distinctBy(AppInfo::packageName)
             .sortedWith(
-                compareByDescending<AppEntry> {
+                compareByDescending<AppInfo> {
                     it.packageName == NotificationPreferences.WECHAT_PACKAGE
                 }.thenComparator { first, second ->
                     collator.compare(first.label, second.label)
@@ -325,172 +333,53 @@ class MainActivity : AppCompatActivity() {
             )
     }
 
-    private fun openAppSelection() {
-        startActivity(Intent(this, AppSelectionActivity::class.java))
+    private fun requestBroadcastEnabled(enabled: Boolean) {
+        if (!enabled) {
+            setBroadcastEnabled(false)
+            return
+        }
+        if (!hasNotificationAccess()) {
+            toast("请先授予通知访问权限")
+            openNotificationSettings()
+            return
+        }
+        if (preferences.snapshot().allowedPackages.isEmpty()) {
+            toast("请先在“应用”页选择至少一个应用")
+            return
+        }
+        val carMode =
+            preferences.snapshot().outputMode == NotificationPreferences.OutputMode.CAR
+        if (carMode && !hasBluetoothPermission()) {
+            bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+            return
+        }
+        val selectedDevice = if (carMode) selectedBluetoothDevice() else null
+        if (carMode && selectedDevice == null) {
+            showBluetoothDeviceDialog()
+            return
+        }
+        if (carMode && preferences.snapshot().targetDeviceName == null) {
+            preferences.setTargetDeviceName(selectedDevice?.productName?.toString())
+        }
+        if (!hasPostNotificationsPermission()) {
+            pendingEnableAfterNotificationPermission = true
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        setBroadcastEnabled(true)
     }
 
-    private fun renderState() {
-        if (!::preferences.isInitialized || !::binding.isInitialized) return
-        val snapshot = preferences.snapshot()
-        val access = hasNotificationAccess()
-        val listenerConnected = AppRuntime.notificationListenerConnected.value
-        val bluetoothPermission = hasBluetoothPermission()
-        val bluetoothDevice = if (bluetoothPermission) selectedBluetoothDevice() else null
-        val engineState = MessageBroadcastManager.engineState.value
-        val setupComplete = access &&
-            listenerConnected &&
-            snapshot.allowedPackages.isNotEmpty() &&
-            (snapshot.outputMode == NotificationPreferences.OutputMode.PHONE_SPEAKER ||
-                bluetoothDevice != null) &&
-            engineState == MessageBroadcastManager.EngineState.READY
-
-        setMasterSwitchChecked(snapshot.enabled)
-        binding.pauseOnLockSwitch.setOnCheckedChangeListener(null)
-        binding.pauseOnLockSwitch.isChecked =
-            snapshot.lockScreenPolicy == NotificationPreferences.LockScreenPolicy.SKIP
-        binding.pauseOnLockSwitch.setOnCheckedChangeListener { _, checked ->
-            preferences.setLockScreenPolicy(
-                if (checked) {
-                    NotificationPreferences.LockScreenPolicy.SKIP
-                } else {
-                    NotificationPreferences.LockScreenPolicy.ANNOUNCE_FULL
-                },
-            )
-            AppRuntime.log.add("UI", "LOCK_SCREEN_POLICY skip=$checked")
-        }
-        binding.outputModeGroup.setOnCheckedChangeListener(null)
-        binding.carOutputRadio.isChecked =
-            snapshot.outputMode == NotificationPreferences.OutputMode.CAR
-        binding.phoneOutputRadio.isChecked =
-            snapshot.outputMode == NotificationPreferences.OutputMode.PHONE_SPEAKER
-        binding.outputModeHint.setText(
-            if (snapshot.outputMode == NotificationPreferences.OutputMode.CAR) {
-                R.string.output_mode_hint_car
-            } else {
-                R.string.output_mode_hint_phone
-            },
-        )
-        binding.outputModeGroup.setOnCheckedChangeListener { _, checkedId ->
-            val outputMode = if (checkedId == R.id.phoneOutputRadio) {
-                NotificationPreferences.OutputMode.PHONE_SPEAKER
-            } else {
-                NotificationPreferences.OutputMode.CAR
-            }
-            preferences.setOutputMode(outputMode)
-            AppRuntime.log.add("UI", "OUTPUT_MODE_CHANGED value=${outputMode.name}")
-            renderState()
-        }
-
-        binding.notificationAccessStatus.text = getString(
-            when {
-                !access -> R.string.notification_access_missing
-                listenerConnected -> R.string.notification_access_granted
-                else -> R.string.notification_listener_connecting
-            },
-        )
-        binding.openNotificationSettingsButton.visibility = if (access) View.GONE else View.VISIBLE
-        binding.bluetoothStatus.text = when {
-            snapshot.outputMode == NotificationPreferences.OutputMode.PHONE_SPEAKER ->
-                getString(R.string.bluetooth_not_required)
-            !bluetoothPermission -> getString(R.string.bluetooth_permission_missing)
-            bluetoothDevice != null -> getString(
-                R.string.bluetooth_connected,
-                bluetoothDevice.productName?.toString().orEmpty().ifBlank { "车机" },
-            )
-            availableBluetoothDevices().size > 1 ->
-                getString(R.string.bluetooth_target_required)
-            else -> getString(R.string.bluetooth_disconnected)
-        }
-        binding.ttsStatus.text = when (engineState) {
-            MessageBroadcastManager.EngineState.READY -> getString(R.string.tts_ready)
-            MessageBroadcastManager.EngineState.UNAVAILABLE -> getString(R.string.tts_unavailable)
-            else -> getString(R.string.tts_checking)
-        }
-
-        val status = when {
-            snapshot.enabled && setupComplete -> Triple(
-                R.string.status_ready,
-                R.string.status_summary_ready,
-                true,
-            )
-            snapshot.enabled -> Triple(
-                R.string.status_setup_needed,
-                R.string.status_summary_setup,
-                false,
-            )
-            else -> Triple(
-                R.string.status_paused,
-                R.string.status_summary_paused,
-                false,
-            )
-        }
-        binding.broadcastStatusPill.setText(status.first)
-        binding.statusSummaryText.setText(status.second)
-        binding.broadcastStatusPill.setBackgroundResource(
-            if (status.third) R.drawable.bg_status_ready else R.drawable.bg_status_attention,
-        )
-        binding.broadcastStatusPill.setTextColor(
-            ContextCompat.getColor(
-                this,
-                if (status.third) R.color.success else R.color.warning,
-            ),
-        )
-        binding.speakSampleButton.isEnabled =
-            snapshot.enabled &&
-                (snapshot.outputMode == NotificationPreferences.OutputMode.PHONE_SPEAKER ||
-                    (bluetoothPermission && bluetoothDevice != null)) &&
-                engineState == MessageBroadcastManager.EngineState.READY
-        binding.quietWaitSeek.progress = (snapshot.quietWaitMillis / 1_000L).toInt()
-        binding.maxWaitSeek.progress = (snapshot.maxWaitMillis / 1_000L).toInt()
-        renderBatchTiming()
-        renderAllowedApps()
-    }
-
-    private fun renderBatchTiming() {
-        binding.quietWaitValue.text = getString(
-            R.string.seconds_value,
-            binding.quietWaitSeek.progress,
-        )
-        binding.maxWaitValue.text = getString(
-            R.string.seconds_value,
-            binding.maxWaitSeek.progress.coerceAtLeast(1),
-        )
-    }
-
-    private fun renderAllowedApps() {
-        if (!::binding.isInitialized || !::preferences.isInitialized) return
-        val selectedPackages = preferences.snapshot().allowedPackages
-        val entriesByPackage = installedApps.associateBy(AppEntry::packageName)
-        val names = selectedPackages.map { packageName ->
-            entriesByPackage[packageName]?.label ?: packageName
-        }.sorted()
-        binding.selectedAppsSummaryText.text = if (names.isEmpty()) {
-            getString(R.string.allowed_apps_empty)
+    private fun setBroadcastEnabled(enabled: Boolean) {
+        preferences.setEnabled(enabled)
+        if (enabled) {
+            AnnouncementForegroundService.start(this)
         } else {
-            getString(
-                R.string.allowed_apps_summary,
-                names.size,
-                names.take(4).joinToString("、") +
-                    if (names.size > 4) "…" else "",
-            )
+            AnnouncementForegroundService.stop(this)
+            AppRuntime.clearRecentMessage()
         }
-
-        binding.allowedAppsContainer.removeAllViews()
-        names.forEach { name ->
-            binding.allowedAppsContainer.addView(
-                TextView(this).apply {
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                    )
-                    setPadding(dp(4), dp(12), dp(4), dp(12))
-                    text = getString(R.string.allowed_app_row, name)
-                    setTextColor(ContextCompat.getColor(context, R.color.text_primary))
-                    textSize = 14f
-                    setTypeface(typeface, Typeface.BOLD)
-                },
-            )
-        }
+        AppRuntime.log.add("UI", "BROADCAST_ENABLED value=$enabled")
+        toast(if (enabled) "消息播报已开启" else "消息播报已暂停")
+        refreshUiState()
     }
 
     private fun playSample() {
@@ -517,7 +406,27 @@ class MainActivity : AppCompatActivity() {
             source = NotificationMessage.Source.EXTRAS,
         )
         if (MessageBroadcastManager.enqueue(sample)) {
-            toast(R.string.sample_queued)
+            toast("示例消息已加入播报队列")
+        }
+    }
+
+    private fun testAiConnection(enteredApiKey: String) {
+        val key = enteredApiKey.trim().ifBlank { aiSettings.readApiKey().orEmpty() }
+        if (key.isBlank()) {
+            toast("请先输入或保存 API Key")
+            return
+        }
+        aiConnectionState = AiConnectionState.TESTING
+        refreshUiState()
+        lifecycleScope.launch {
+            val result = DeepSeekClient().verify(key)
+            aiConnectionState = if (result.isSuccess) {
+                AiConnectionState.SUCCESS
+            } else {
+                AiConnectionState.FAILED
+            }
+            AppRuntime.log.add("AI", "CONNECTION_TEST success=${result.isSuccess}")
+            refreshUiState()
         }
     }
 
@@ -526,17 +435,62 @@ class MainActivity : AppCompatActivity() {
         startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
     }
 
-    private fun hasNotificationAccess(): Boolean =
-        packageName in NotificationManagerCompat.getEnabledListenerPackages(this)
+    private fun requestDeviceSelection() {
+        if (
+            preferences.snapshot().outputMode ==
+            NotificationPreferences.OutputMode.PHONE_SPEAKER
+        ) {
+            toast("当前使用手机调试输出，可在“播报与输出”中切换")
+            return
+        }
+        if (!hasBluetoothPermission()) {
+            bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            showBluetoothDeviceDialog()
+        }
+    }
 
-    private fun hasBluetoothPermission(): Boolean =
-        ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) ==
-            PackageManager.PERMISSION_GRANTED
-
-    private fun hasPostNotificationsPermission(): Boolean =
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
-            PackageManager.PERMISSION_GRANTED
+    private fun showBluetoothDeviceDialog() {
+        val devices = availableBluetoothDevices()
+        if (devices.isEmpty()) {
+            toast("未找到可用的蓝牙通话设备")
+            refreshUiState()
+            return
+        }
+        if (devices.size == 1) {
+            preferences.setTargetDeviceName(devices.single().productName?.toString())
+            AppRuntime.log.add("UI", "TARGET_DEVICE_SELECTED single=true")
+            if (preferences.snapshot().enabled) {
+                AnnouncementForegroundService.start(this)
+            }
+            if (preferences.snapshot().replayMissedOnReconnect) {
+                NotificationBackfillCoordinator.request()
+            }
+            refreshUiState()
+            return
+        }
+        val targetName = preferences.snapshot().targetDeviceName
+        val checked = devices.indexOfFirst { it.productName?.toString() == targetName }
+        AlertDialog.Builder(this)
+            .setTitle("选择车机输出")
+            .setSingleChoiceItems(
+                devices.map { DeviceSnapshot.run { it.description() } }.toTypedArray(),
+                checked,
+            ) { dialog, which ->
+                preferences.setTargetDeviceName(devices[which].productName?.toString())
+                AppRuntime.log.add("UI", "TARGET_DEVICE_SELECTED single=false")
+                dialog.dismiss()
+                if (preferences.snapshot().enabled) {
+                    AnnouncementForegroundService.start(this)
+                }
+                if (preferences.snapshot().replayMissedOnReconnect) {
+                    NotificationBackfillCoordinator.request()
+                }
+                refreshUiState()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
 
     private fun availableBluetoothDevices(): List<AudioDeviceInfo> {
         if (!hasBluetoothPermission()) return emptyList()
@@ -558,36 +512,38 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showBluetoothDeviceDialog() {
-        val devices = availableBluetoothDevices()
-        if (devices.isEmpty()) {
-            toast(R.string.no_communication_device)
-            renderState()
-            return
-        }
-        if (devices.size == 1) {
-            preferences.setTargetDeviceName(devices.single().productName?.toString())
-            AppRuntime.log.add("UI", "TARGET_DEVICE_SELECTED single=true")
-            renderState()
-            return
+    private fun refreshUiState() {
+        if (!::preferences.isInitialized || !::aiSettings.isInitialized) return
+        val bluetoothPermission = hasBluetoothPermission()
+        val availableDevices = if (bluetoothPermission) {
+            availableBluetoothDevices()
+        } else {
+            emptyList()
         }
         val targetName = preferences.snapshot().targetDeviceName
-        val checked = devices.indexOfFirst { it.productName?.toString() == targetName }
-        AlertDialog.Builder(this)
-            .setTitle(R.string.select_bluetooth_target)
-            .setSingleChoiceItems(
-                devices.map {
-                    DeviceSnapshot.run { it.description() }
-                }.toTypedArray(),
-                checked,
-            ) { dialog, which ->
-                preferences.setTargetDeviceName(devices[which].productName?.toString())
-                AppRuntime.log.add("UI", "TARGET_DEVICE_SELECTED single=false")
-                dialog.dismiss()
-                renderState()
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+        val selectedName = if (targetName != null) {
+            availableDevices.firstOrNull {
+                it.productName?.toString() == targetName
+            }?.productName?.toString()
+        } else {
+            availableDevices.singleOrNull()?.productName?.toString()
+        }
+        uiState = ProductUiState(
+            preferences = preferences.snapshot(),
+            ai = aiSettings.snapshot(),
+            notificationAccess = hasNotificationAccess(),
+            listenerConnected = AppRuntime.notificationListenerConnected.value,
+            bluetoothPermission = bluetoothPermission,
+            selectedDeviceName = selectedName,
+            availableDeviceNames = availableDevices.map {
+                it.productName?.toString().orEmpty().ifBlank { "蓝牙通话设备" }
+            },
+            engineState = MessageBroadcastManager.engineState.value,
+            recentMessage = AppRuntime.recentMessage.value,
+            apps = apps,
+            appsLoading = appsLoading,
+            aiConnectionState = aiConnectionState,
+        )
     }
 
     private fun registerDeviceCallback() {
@@ -596,35 +552,19 @@ class MainActivity : AppCompatActivity() {
         deviceCallbackRegistered = true
     }
 
-    private fun setMasterSwitchChecked(checked: Boolean) {
-        renderingMasterSwitch = true
-        binding.masterSwitch.isChecked = checked
-        renderingMasterSwitch = false
-    }
+    private fun hasNotificationAccess(): Boolean =
+        packageName in NotificationManagerCompat.getEnabledListenerPackages(this)
 
-    private fun setBroadcastEnabled(enabled: Boolean) {
-        preferences.setEnabled(enabled)
-        if (enabled) {
-            AnnouncementForegroundService.start(this)
-        } else {
-            AnnouncementForegroundService.stop(this)
-            AppRuntime.clearRecentMessage()
-        }
-        AppRuntime.log.add("UI", "BROADCAST_ENABLED value=$enabled")
-        toast(
-            if (enabled) {
-                R.string.broadcast_enabled_toast
-            } else {
-                R.string.broadcast_disabled_toast
-            },
-        )
-        renderState()
-    }
+    private fun hasBluetoothPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) ==
+            PackageManager.PERMISSION_GRANTED
 
-    private fun dp(value: Int): Int =
-        (value * resources.displayMetrics.density).toInt()
+    private fun hasPostNotificationsPermission(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
 
-    private fun toast(resourceId: Int) {
-        Toast.makeText(this, resourceId, Toast.LENGTH_LONG).show()
+    private fun toast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
 }

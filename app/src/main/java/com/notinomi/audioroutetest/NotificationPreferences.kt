@@ -30,6 +30,10 @@ class NotificationPreferences(context: Context) {
         val quietWaitMillis: Long,
         val maxWaitMillis: Long,
         val outputMode: OutputMode,
+        val replayMissedOnReconnect: Boolean,
+        val privacyModeEnabled: Boolean,
+        val announceSenderInPrivacyMode: Boolean,
+        val announceContentInPrivacyMode: Boolean,
     ) {
         fun allows(packageName: String): Boolean =
             enabled && packageName in allowedPackages
@@ -62,6 +66,19 @@ class NotificationPreferences(context: Context) {
             quietWaitMillis = preferences.getLong(KEY_QUIET_WAIT_MILLIS, DEFAULT_QUIET_WAIT_MILLIS),
             maxWaitMillis = preferences.getLong(KEY_MAX_WAIT_MILLIS, DEFAULT_MAX_WAIT_MILLIS),
             outputMode = outputMode,
+            replayMissedOnReconnect = preferences.getBoolean(
+                KEY_REPLAY_MISSED_ON_RECONNECT,
+                false,
+            ),
+            privacyModeEnabled = preferences.getBoolean(KEY_PRIVACY_MODE_ENABLED, false),
+            announceSenderInPrivacyMode = preferences.getBoolean(
+                KEY_PRIVACY_ANNOUNCE_SENDER,
+                false,
+            ),
+            announceContentInPrivacyMode = preferences.getBoolean(
+                KEY_PRIVACY_ANNOUNCE_CONTENT,
+                false,
+            ),
         )
     }
 
@@ -107,6 +124,24 @@ class NotificationPreferences(context: Context) {
         preferences.edit { putString(KEY_OUTPUT_MODE, outputMode.name) }
     }
 
+    fun setReplayMissedOnReconnect(enabled: Boolean) {
+        preferences.edit { putBoolean(KEY_REPLAY_MISSED_ON_RECONNECT, enabled) }
+    }
+
+    fun setPrivacyModeEnabled(enabled: Boolean) {
+        preferences.edit { putBoolean(KEY_PRIVACY_MODE_ENABLED, enabled) }
+    }
+
+    fun setPrivacyAnnouncementFields(
+        announceSender: Boolean,
+        announceContent: Boolean,
+    ) {
+        preferences.edit {
+            putBoolean(KEY_PRIVACY_ANNOUNCE_SENDER, announceSender)
+            putBoolean(KEY_PRIVACY_ANNOUNCE_CONTENT, announceContent)
+        }
+    }
+
     companion object {
         const val WECHAT_PACKAGE = "com.tencent.mm"
         const val DEFAULT_QUIET_WAIT_MILLIS = 2_000L
@@ -120,5 +155,9 @@ class NotificationPreferences(context: Context) {
         private const val KEY_QUIET_WAIT_MILLIS = "quiet_wait_millis"
         private const val KEY_MAX_WAIT_MILLIS = "max_wait_millis"
         private const val KEY_OUTPUT_MODE = "output_mode"
+        private const val KEY_REPLAY_MISSED_ON_RECONNECT = "replay_missed_on_reconnect"
+        private const val KEY_PRIVACY_MODE_ENABLED = "privacy_mode_enabled"
+        private const val KEY_PRIVACY_ANNOUNCE_SENDER = "privacy_announce_sender"
+        private const val KEY_PRIVACY_ANNOUNCE_CONTENT = "privacy_announce_content"
     }
 }

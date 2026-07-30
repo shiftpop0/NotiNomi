@@ -21,7 +21,14 @@ class DeepSeekSummarizer(
         val apiKey = settings.readApiKey() ?: return fallback
         val startedAt = android.os.SystemClock.elapsedRealtime()
         val result = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
-            client.summarize(apiKey, messages)
+            client.summarize(
+                apiKey = apiKey,
+                messages = messages,
+                systemPrompt = AiPromptPolicy.systemPrompt(
+                    style = snapshot.summaryStyle,
+                    customInstruction = snapshot.customInstruction,
+                ),
+            )
         } ?: run {
             log.add("AI", "SUMMARY_FALLBACK reason=timeout messageCount=${messages.size}")
             return fallback

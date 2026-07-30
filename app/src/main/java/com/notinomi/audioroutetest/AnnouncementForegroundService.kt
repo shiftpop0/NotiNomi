@@ -11,6 +11,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.os.IBinder
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -23,9 +26,25 @@ import androidx.core.content.ContextCompat
  * master switch.
  */
 class AnnouncementForegroundService : Service() {
+    private lateinit var audioManager: AudioManager
+    private var deviceCallbackRegistered = false
+    private var targetConnected = false
+
+    private val deviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            handleDeviceConnectionChanged()
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            handleDeviceConnectionChanged()
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
+        audioManager = getSystemService(AudioManager::class.java)
         createChannel()
+        registerDeviceCallback()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -43,6 +62,7 @@ class AnnouncementForegroundService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        if (!deviceCallbackRegistered) registerDeviceCallback()
         val snapshot = preferences.snapshot()
         if (
             snapshot.outputMode == NotificationPreferences.OutputMode.CAR &&
@@ -82,6 +102,10 @@ class AnnouncementForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        if (deviceCallbackRegistered) {
+            runCatching { audioManager.unregisterAudioDeviceCallback(deviceCallback) }
+            deviceCallbackRegistered = false
+        }
         MessageBroadcastManager.shutdown()
         AppRuntime.log.add("BROADCAST", "FOREGROUND_SERVICE_DESTROYED")
         super.onDestroy()
@@ -132,6 +156,56 @@ class AnnouncementForegroundService : Service() {
                 ).build(),
             )
             .build()
+    }
+
+    private fun registerDeviceCallback() {
+        if (
+            deviceCallbackRegistered ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        targetConnected = isTargetConnected()
+        audioManager.registerAudioDeviceCallback(deviceCallback, null)
+        deviceCallbackRegistered = true
+    }
+
+    private fun handleDeviceConnectionChanged() {
+        val connected = isTargetConnected()
+        val snapshot = NotificationPreferences(applicationContext).snapshot()
+        if (
+            !targetConnected &&
+            connected &&
+            snapshot.enabled &&
+            snapshot.outputMode == NotificationPreferences.OutputMode.CAR &&
+            snapshot.replayMissedOnReconnect
+        ) {
+            AppRuntime.log.add("BROADCAST", "TARGET_DEVICE_RECONNECTED backfill=true")
+            NotificationBackfillCoordinator.request()
+        }
+        targetConnected = connected
+    }
+
+    private fun isTargetConnected(): Boolean {
+        if (
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        val devices = runCatching {
+            audioManager.availableCommunicationDevices.filter {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+            }
+        }.getOrDefault(emptyList())
+        val targetName = NotificationPreferences(applicationContext).snapshot().targetDeviceName
+        return if (targetName == null) {
+            devices.size == 1
+        } else {
+            devices.any { it.productName?.toString() == targetName }
+        }
     }
 
     companion object {

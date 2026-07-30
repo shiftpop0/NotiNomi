@@ -1,10 +1,12 @@
 package com.notinomi.audioroutetest
 
 import android.app.KeyguardManager
+import android.app.Notification
 import android.content.ComponentName
 import android.os.SystemClock
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import androidx.core.app.NotificationCompat
 
 /**
  * System notification entry point.
@@ -18,6 +20,7 @@ class NotiNomiNotificationListener : NotificationListenerService() {
     private lateinit var keyguardManager: KeyguardManager
     private val parser = NotificationMessageParser()
     private val deduplicator = NotificationMessageDeduplicator()
+    private var lastBackfillSignature: String? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -29,10 +32,12 @@ class NotiNomiNotificationListener : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         AppRuntime.setNotificationListenerConnected(true)
+        NotificationBackfillCoordinator.install(this, ::announceActiveNotificationSummary)
         AppRuntime.log.add(TAG, "LISTENER_CONNECTED")
     }
 
     override fun onListenerDisconnected() {
+        NotificationBackfillCoordinator.uninstall(this)
         AppRuntime.setNotificationListenerConnected(false)
         AppRuntime.log.add(TAG, "LISTENER_DISCONNECTED")
         requestRebind(ComponentName(this, NotiNomiNotificationListener::class.java))
@@ -110,13 +115,98 @@ class NotiNomiNotificationListener : NotificationListenerService() {
     }
 
     override fun onDestroy() {
+        NotificationBackfillCoordinator.uninstall(this)
         AppRuntime.setNotificationListenerConnected(false)
         super.onDestroy()
     }
 
     private fun appDisplayName(packageName: String): String = when (packageName) {
         NotificationPreferences.WECHAT_PACKAGE -> "微信"
-        else -> "应用"
+        else -> runCatching {
+            val info = packageManager.getApplicationInfo(packageName, 0)
+            packageManager.getApplicationLabel(info).toString()
+        }.getOrDefault("应用")
+    }
+
+    private fun announceActiveNotificationSummary() {
+        val snapshot = preferences.snapshot()
+        if (
+            !snapshot.enabled ||
+            !snapshot.replayMissedOnReconnect ||
+            snapshot.outputMode != NotificationPreferences.OutputMode.CAR
+        ) {
+            return
+        }
+        val active = runCatching { activeNotifications.orEmpty().toList() }
+            .onFailure {
+                AppRuntime.log.add(TAG, "BACKFILL_QUERY_FAILED type=${it.javaClass.simpleName}")
+            }
+            .getOrDefault(emptyList())
+            .filter { notification ->
+                notification.packageName in snapshot.allowedPackages &&
+                    notification.notification.flags and Notification.FLAG_GROUP_SUMMARY == 0
+            }
+        if (active.isEmpty()) {
+            AppRuntime.log.add(TAG, "BACKFILL_SKIPPED reason=no_active_notifications")
+            return
+        }
+        val signature = active
+            .sortedBy { it.key }
+            .joinToString("|") { "${it.key}:${it.postTime}:${estimateMessageCount(it)}" }
+        if (signature == lastBackfillSignature) {
+            AppRuntime.log.add(TAG, "BACKFILL_SKIPPED reason=unchanged_notifications")
+            return
+        }
+        val counts = active
+            .groupBy(StatusBarNotification::getPackageName)
+            .map { (packageName, notifications) ->
+                appDisplayName(packageName) to notifications.sumOf(::estimateMessageCount)
+            }
+            .sortedBy { it.first }
+        val summary = BackfillSummaryFormatter.format(counts)
+        if (summary.isBlank()) return
+
+        val now = System.currentTimeMillis()
+        val message = NotificationMessage(
+            packageName = packageName,
+            notificationKey = "backfill-$now",
+            notificationId = 0,
+            notificationTag = "backfill",
+            postedAtMillis = now,
+            messageAtMillis = now,
+            sender = null,
+            conversation = null,
+            content = summary,
+            speechText = summary,
+            dedupeKey = "backfill-$now",
+            source = NotificationMessage.Source.EXTRAS,
+        )
+        val accepted = MessageBroadcastCoordinatorRegistry.enqueue(message)
+        if (accepted) lastBackfillSignature = signature
+        AppRuntime.log.add(
+            TAG,
+            "BACKFILL_HANDOFF accepted=$accepted appCount=${counts.size} " +
+                "messageCount=${counts.sumOf { it.second }}",
+        )
+    }
+
+    private fun estimateMessageCount(notification: StatusBarNotification): Int {
+        val aggregateCount = runCatching { parser.parse(notification)?.aggregateCount }
+            .getOrNull()
+            ?: 0
+        val messagingCount = runCatching {
+            NotificationCompat.MessagingStyle
+                .extractMessagingStyleFromNotification(notification.notification)
+                ?.messages
+                ?.size
+                ?: 0
+        }.getOrDefault(0)
+        return maxOf(
+            1,
+            notification.notification.number,
+            aggregateCount,
+            messagingCount,
+        )
     }
 
     private companion object {
